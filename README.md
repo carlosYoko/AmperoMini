@@ -17,15 +17,14 @@
 ├── Components/     效果算法、鼓机、MIDI、调音器和 USB 组件
 ├── Drivers/        编解码器、显示、存储及总线驱动
 ├── SDK/            芯片支持包、CMSIS 和中间件
-├── Tools/          算法转换与 USB 固件打包工具
-│   ├── Bin/        MCU、DSP 应用镜像及出厂资源
-│   └── Output/     生成的 USB 固件包
-└── Docs/           MCU 依赖的 SHA-256 校验清单
+└── Tools/          算法转换与 USB 固件打包工具
+    ├── Bin/        MCU、DSP 应用镜像及出厂资源
+    └── Output/     生成的 USB 固件包
 ```
 
 ### 依赖说明
 
-两个工程使用 Keil µVision 5 和 Arm Compiler 5.06 update 7。MainMCU 使用 emWin V5.38 和调音器库 `Components/Tuner/tunerlib3.lib`。可用清单中的 `tuner/tunerlib3.lib` 条目核对该库的 SHA-256。[依赖校验清单](Docs/mcu-local-dependencies.sha256)
+两个工程使用 Keil µVision 5 和 Arm Compiler 5.06 update 7。MainMCU 使用 emWin V5.38 和调音器库 `Components/Tuner/tunerlib3.lib`。
 
 ### 一键生成 USB 固件包
 
@@ -54,15 +53,14 @@ This repository makes the two Keil application projects and the USB firmware pac
 ├── Components/     Effects, drum machine, MIDI, tuner, and USB components
 ├── Drivers/        Codec, display, storage, and bus drivers
 ├── SDK/            Device support files, CMSIS, and middleware
-├── Tools/          Algorithm conversion and USB firmware packaging tools
-│   ├── Bin/        MCU and DSP application images and factory resources
-│   └── Output/     Generated USB firmware packages
-└── Docs/           SHA-256 checksums for MCU dependencies
+└── Tools/          Algorithm conversion and USB firmware packaging tools
+    ├── Bin/        MCU and DSP application images and factory resources
+    └── Output/     Generated USB firmware packages
 ```
 
 ### Dependencies
 
-Both projects use Keil µVision 5 and Arm Compiler 5.06 update 7. MainMCU uses emWin V5.38 and the tuner library at `Components/Tuner/tunerlib3.lib`. To verify the library, compare its SHA-256 with the `tuner/tunerlib3.lib` entry in the checksum list. [Dependency checksums](Docs/mcu-local-dependencies.sha256)
+Both projects use Keil µVision 5 and Arm Compiler 5.06 update 7. MainMCU uses emWin V5.38 and the tuner library at `Components/Tuner/tunerlib3.lib`.
 
 ### One-click USB firmware packaging
 

@@ -438,45 +438,6 @@ static void _cbDialog(WM_MESSAGE * pMsg) {
 			}
 			break;
 		case ID_BUTTON_LCD_CONFIG:
-			#if 0
-			switch (NCode) {
-			case WM_NOTIFICATION_CLICKED:
-				break;
-			case WM_NOTIFICATION_RELEASED:
-				for(int j=0;j<(sizeof(LcdFlagString));j++)
-					FlashLcdFlagString[j] = '\0';
-
-				PageRead(LCD_FLAG_ADDER, sizeof(LcdFlagString), (uint8_t *)FlashLcdFlagString);
-				for(LcdFlagString_index=0;LcdFlagString_index<sizeof(LcdFlagString);LcdFlagString_index++)
-				{
-					if(LcdFlagString[LcdFlagString_index] != FlashLcdFlagString[LcdFlagString_index])
-					{
-						__NOP();
-						break;
-					}
-				}
-				if(LcdFlagString_index == sizeof(LcdFlagString))
-				{
-					EraseSectorRT(LCD_FLAG_ADDER);
-
-					hItem = WM_GetDialogItem(pMsg->hWin, ID_BUTTON_LCD_CONFIG);
-					BUTTON_SetText(hItem, "OldLCD");	
-
-					BUTTON_SetTextColor(hItem, BUTTON_CI_UNPRESSED, GUI_BLACK);			
-				}
-				else
-				{
-					FlashAnyWrite(LcdFlagString, LCD_FLAG_ADDER, sizeof(LcdFlagString));	
-
-					hItem = WM_GetDialogItem(pMsg->hWin, ID_BUTTON_LCD_CONFIG);
-					BUTTON_SetText(hItem, "NewLCD");	
-
-					BUTTON_SetTextColor(hItem, BUTTON_CI_UNPRESSED, GUI_RED);
-				}
-				break;
-			}
-			break;
-			#endif
 		case ID_BUTTON_TOUCH_CONFIG:
 			switch (NCode) {
 			case WM_NOTIFICATION_CLICKED:

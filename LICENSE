@@ -4,7 +4,7 @@ Version 1.0
 Copyright (c) 2026 Hotone Audio Co., Ltd.
 All rights reserved except as expressly licensed below.
 
-IMPORTANT: Replace the bracketed copyright-holder name before publication. This is a custom, non-OSI-approved, source-available license. It is not an open-source license under the Open Source Definition.
+IMPORTANT: This is a custom, non-OSI-approved, source-available license. It is not an open-source license under the Open Source Definition.
 
 1. Definitions
 
@@ -80,4 +80,4 @@ The repository's disclaimers provide additional explanation of project status an
 
 12. Language
 
-The English text of this LICENSE is the authoritative license text. Any translation, including LICENSE_CN.md, is provided for convenience only. In the event of inconsistency, the English text controls.
+The English text of this LICENSE is the authoritative license text. Any translation is provided for convenience only. In the event of inconsistency, the English text controls.
