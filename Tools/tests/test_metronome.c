@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "../../MainDSP/Audio/metronome_engine.h"
+#include "../../Components/Metronome/practice_statistics.h"
 
 #define FRAMES 64u
 #define LEASE_FRAMES 44100u
@@ -269,17 +270,20 @@ static void test_lease_expiry(void)
     assert(ack(&engine, &restart).state == METRONOME_EXPIRED);
     memset(out, 0, sizeof(out));
     metronome_mix(&engine, &restart, out, FRAMES, 0);
-    assert(memcmp(out, tones[BELL], sizeof(out)) == 0); /* Fresh command restarts a plain metronome after expiry. */
+    assert(ack(&engine, &restart).state == METRONOME_EXPIRED);
+    restart = publish_plain(restart, config, 1);
+    metronome_mix(&engine, &restart, out, FRAMES, 0);
+    assert(memcmp(out, tones[BELL], sizeof(out)) == 0); /* Only explicit Start opens another take. */
     assert(ack(&engine, &restart).position == 0);
 }
 
 static void test_training_wire(void)
 {
     MetronomeSettings settings = {metronome_pack_config(80, 1, 1, 1, 1, 1),
-                                  {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}, {0}, 0};
+                                  {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}, {0}, 0, 0};
     MetronomeSettings decoded;
     MetronomeTelemetry data = {.remaining_seconds = 3600, .position = 7, .state = METRONOME_LEAD_IN,
-                               .bpm = 80, .lead_in_bar = 4};
+                               .bpm = 80, .lead_in_bar = 4, .take.state = METRONOME_TAKE_ACTIVE};
     MetronomeTelemetry readback;
     uint8_t restart;
     uint16_t token;
@@ -287,9 +291,9 @@ static void test_training_wire(void)
     volatile uint8_t reply[METRONOME_REPLY_BYTES];
     /* The payload byte layout is fixed and independent of C struct padding. */
     const uint8_t request_bytes[METRONOME_REQUEST_BYTES] =
-        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 4, 0, 0, 0, 0};
+        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 5, 0, 0, 0, 0};
     const uint8_t reply_bytes[METRONOME_REPLY_BYTES] =
-        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 4, [47] = 2};
+        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 5, [47] = 2, [48] = 1};
     metronome_encode_request(request, &settings, 1, 0x12b5);
     for (unsigned int i = 0; i < sizeof(request); ++i)
         assert(request[i] == request_bytes[i]);
@@ -344,7 +348,8 @@ static void test_training_wire(void)
 
     settings.config |= METRONOME_ENABLED;
     settings.training.max_bpm = 100;
-    data = (MetronomeTelemetry){.remaining_seconds = 12, .state = METRONOME_PRACTICE, .bpm = 100};
+    data = (MetronomeTelemetry){.remaining_seconds = 12, .state = METRONOME_PRACTICE, .bpm = 100,
+                                .take = {1, 0, METRONOME_TAKE_ACTIVE}};
     assert(metronome_valid_telemetry(&settings, &data));
     data.bpm = 101;
     assert(!metronome_valid_telemetry(&settings, &data));
@@ -375,7 +380,7 @@ static void test_measure_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 1, 0, 1, 0, 1),
-                                  {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}, {0}, 0};
+                                  {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}, {0}, 0, 0};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t bar = 3u * METRONOME_MINUTE_SAMPLES / 120u;
     MetronomeTelemetry live = play_muted(&engine, &command, 1);
@@ -408,7 +413,7 @@ static void test_minute_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(137, 0, 1, 0, 2, 1),
-                                  {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}, {0}, 0};
+                                  {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}, {0}, 0, 0};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     /* The one-minute threshold falls between downbeats at beats 136 and 140. */
     const uint32_t first = expected_onset(140, 137);
@@ -430,7 +435,7 @@ static void test_duration_and_training_expiry(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 0, 1, 1, 0, 1),
-                                  {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}, {0}, 0};
+                                  {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}, {0}, 0, 0};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t lead = 8u * METRONOME_SAMPLE_RATE;
     int32_t out[FRAMES * 2u] = {0};
@@ -487,7 +492,7 @@ static void test_pattern_samples(MetronomePattern pattern, uint8_t meter, uint8_
     const unsigned int final_pulse = 2u * (on + off) * unit;
     const uint32_t last_frame = expected_onset(final_pulse, speed) + TICK_FRAMES;
     MetronomeEngine engine = {0};
-    MetronomeSettings settings = {metronome_pack_config(bpm, subdivision, meter, 1, 0, 1), {0}, pattern, 0};
+    MetronomeSettings settings = {metronome_pack_config(bpm, subdivision, meter, 1, 0, 1), {0}, pattern, 0, 0};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     uint32_t pulse = 0, onset = 0, next = expected_onset(1, speed);
     unsigned int step = 0;
@@ -525,7 +530,7 @@ static void test_pattern_transport_and_wire(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {
-        metronome_pack_config(250, 3, 1, 1, 0, 1), {0}, {METRONOME_PATTERN_BURSTS, 0, 3}, 0
+        metronome_pack_config(250, 3, 1, 1, 0, 1), {0}, {METRONOME_PATTERN_BURSTS, 0, 3}, 0, 0
     };
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     /* Master mute still advances the clock into the first rest pulse. */
@@ -970,6 +975,221 @@ static void test_bend_wire(void)
     assert(!metronome_valid_telemetry(&decoded, &live));
 }
 
+/* Mimic the foreground Stop boundary: take the last completed audio
+ * snapshot, publish before replying, and keep the result for a retry. */
+static MetronomeTelemetry stats_stop(PracticeRun *run, MetronomeTelemetry cached, uint16_t token)
+{
+    const MetronomeSnapshot snapshot = metronome_snapshot(&run->engine);
+    MetronomeSettings stop = run->command.settings;
+    stop.config &= ~METRONOME_ENABLED;
+    MetronomeTelemetry final = metronome_stop_telemetry(&snapshot, &run->command, &stop, &cached);
+    run->command = metronome_publish(run->command, &stop, 0);
+    uint8_t wire[METRONOME_REPLY_BYTES];
+    metronome_encode_reply(wire, 1, &final, token);
+    assert(metronome_decode_reply(wire, &stop, token, &final));
+    return final;
+}
+
+static void test_statistics_clock(void)
+{
+    PracticeStatistics stats = {0};
+    PracticeRun run = {0};
+    MetronomeSettings settings = {.config = metronome_pack_config(120, 0, 1, 0, 0, 1)};
+    for (uint32_t id = 1; id <= 4; ++id)
+    {
+        settings.take_id = id;
+        run.command = metronome_publish(run.command, &settings, 1);
+        practice_stats_begin(&stats, id, settings.analysis);
+        /* No run poll seen by the MCU; each take is only 0.25 seconds. */
+        play_muted(&run.engine, &run.command, METRONOME_SAMPLE_RATE / 4u);
+        const MetronomeTelemetry final = stats_stop(&run, metronome_no_telemetry(0), 1);
+        assert(final.take.state == METRONOME_TAKE_CLOSED && final.take.frames == METRONOME_SAMPLE_RATE / 4u);
+        int32_t out[2] = {0};
+        metronome_mix(&run.engine, &run.command, out, 1, 0);
+        assert(out[0] == 0 && out[1] == 0 && !run.engine.lease_samples);
+        /* First reply lost; retry after the DSP has consumed Stop. */
+        const MetronomeTelemetry retry = stats_stop(&run, final, 2);
+        assert(retry.take.state == final.take.state && retry.take.frames == final.take.frames);
+        practice_stats_receive(&stats, id, &retry, 200);
+        practice_stats_receive(&stats, id, &retry, 200);
+    }
+    assert(stats.summary.frames == METRONOME_SAMPLE_RATE && !stats.summary.bars && !stats.summary.partial);
+
+    const uint32_t bar = METRONOME_SAMPLE_RATE * 2u; /* 120 BPM, 4/4. */
+    settings.take_id++;
+    settings.training.lead_in = 1;
+    settings.training.duration_minutes = 1;
+    run.command = metronome_publish(run.command, &settings, 1);
+    practice_stats_begin(&stats, settings.take_id, settings.analysis);
+    MetronomeTelemetry live = play_muted(&run.engine, &run.command, bar);
+    assert(live.state == METRONOME_LEAD_IN && !live.take.frames && !live.take.bars);
+    live = play_muted(&run.engine, &run.command, 1);
+    assert(live.state == METRONOME_PRACTICE && live.take.frames == 1 && !live.take.bars);
+    practice_stats_receive(&stats, settings.take_id, &live, 200);
+    live = play_muted(&run.engine, &run.command, 30u * bar - 1u);
+    assert(live.state == METRONOME_COMPLETE && live.take.state == METRONOME_TAKE_COMPLETE);
+    assert(live.take.frames == 30u * bar && live.take.bars == 30u); /* No next downbeat needed. */
+    /* The completion poll was lost; Back/Stop still confirms it. */
+    const MetronomeTelemetry completed = stats_stop(&run, metronome_no_telemetry(0), 3);
+    assert(completed.take.state == METRONOME_TAKE_COMPLETE);
+    practice_stats_receive(&stats, settings.take_id, &completed, 200);
+    practice_stats_receive(&stats, settings.take_id, &live, 200);
+    assert(stats.summary.frames == METRONOME_SAMPLE_RATE + 30u * bar && stats.summary.bars == 30u);
+
+    settings.take_id++;
+    settings.training = (MetronomeTraining){0};
+    settings.pattern.mode = METRONOME_PATTERN_SILENT_CLICK;
+    run.command = metronome_publish(run.command, &settings, 1);
+    live = play_muted(&run.engine, &run.command, 5u * bar - 1u);
+    assert(live.cycle_step == 5 && live.take.bars == 4 && live.take.frames == 5u * bar - 1u);
+    live = play_muted(&run.engine, &run.command, 1);
+    assert(live.cycle_step == 5 && live.take.bars == 5 && live.take.frames == 5u * bar);
+    settings.take_id++;
+    settings.pattern = (MetronomePattern){.mode = METRONOME_PATTERN_BURSTS, .burst_index = 1, .rest_index = 1};
+    run.command = metronome_publish(run.command, &settings, 1);
+    live = play_muted(&run.engine, &run.command, 2u * bar);
+    assert(!metronome_pattern_audible(&settings.pattern, live.cycle_step));
+    assert(live.take.bars == 2 && live.take.frames == 2u * bar);
+
+    settings.take_id++;
+    settings.pattern = (MetronomePattern){0};
+    settings.analysis = METRONOME_ANALYSIS_BENDS;
+    run.command = metronome_publish(run.command, &settings, 1);
+    live = play_muted(&run.engine, &run.command, 2u * bar);
+    assert(!live.take.bars && live.take.frames == 2u * bar);
+}
+
+static void test_statistics_results(void)
+{
+    PracticeStatistics stats = {0};
+    PracticeRun run = practice_start(METRONOME_ANALYSIS_PICKING);
+    practice_stats_begin(&stats, 0, METRONOME_ANALYSIS_PICKING);
+    const uint32_t tick = expected_onset(1, 137u * 2u);
+    practice_until(&run, tick);
+    practice_feed(&run, 600, 400000, 1);
+    const MetronomeTelemetry first = practice_poll(&run, 1);
+    assert(first.analysis.hits == 1);
+    practice_stats_receive(&stats, 0, &first, 200);
+    practice_stats_receive(&stats, 0, &first, 200);
+    assert(stats.summary.frames == first.take.frames && !stats.summary.picking_valid);
+    /* No response delivered for two renewals; final counters are absolute. */
+    practice_until(&run, expected_onset(2, 137u * 2u) + 3600u);
+    (void)practice_poll(&run, 2);
+    practice_feed(&run, 600, 400000, 1);
+    const MetronomeTelemetry later = practice_poll(&run, 3);
+    practice_stats_receive(&stats, 99, &later, 200); /* Wrong take. */
+    assert(stats.summary.frames == first.take.frames);
+    const MetronomeTelemetry final = stats_stop(&run, metronome_no_telemetry(0), 4);
+    practice_stats_receive(&stats, 0, &final, 200);
+    practice_stats_receive(&stats, 0, &first, 200);
+    assert(stats.summary.frames == run.frame && stats.summary.picking_valid);
+    assert(stats.summary.hits == 1 && stats.summary.missed == 1 && stats.summary.extra == 1);
+
+    MetronomeSettings settings = run.command.settings;
+    settings.config |= METRONOME_ENABLED;
+    settings.take_id = 1;
+    run.command = metronome_publish(run.command, &settings, 1);
+    practice_stats_begin(&stats, 1, settings.analysis);
+    const uint64_t before = stats.summary.frames;
+    practice_feed(&run, FRAMES, 0, 0);
+    const MetronomeTelemetry empty = stats_stop(&run, metronome_no_telemetry(0), 5);
+    practice_stats_receive(&stats, 1, &empty, 200);
+    assert(stats.summary.frames == before + FRAMES && stats.summary.hits == 1);
+
+    settings.take_id = 2;
+    run.command = metronome_publish(run.command, &settings, 1);
+    practice_stats_begin(&stats, 2, settings.analysis);
+    practice_feed(&run, FRAMES * 2u, 0, 0);
+    const MetronomeTelemetry confirmed = practice_poll(&run, 6);
+    practice_stats_receive(&stats, 2, &confirmed, 200);
+    practice_stats_receive(&stats, 0, &first, 200); /* Old take. */
+    /* Simulate an older prefix of the same take, and ignore it as well. */
+    MetronomeTelemetry older = confirmed;
+    older.take.frames = FRAMES;
+    practice_stats_receive(&stats, 2, &older, 200);
+    practice_feed(&run, LEASE_FRAMES, 0, 0);
+    const MetronomeTelemetry expired = stats_stop(&run, metronome_no_telemetry(0), 7);
+    assert(expired.take.state == METRONOME_TAKE_EXPIRED);
+    practice_stats_receive(&stats, 2, &expired, 200);
+    assert(stats.summary.frames == before + 3u * FRAMES && stats.summary.partial && stats.summary.hits == 1);
+
+    run = practice_start(METRONOME_ANALYSIS_BENDS);
+    practice_stats_begin(&stats, 3, METRONOME_ANALYSIS_BENDS);
+    const MetronomeSettings preserved = settings;
+    MetronomeTelemetry bend = stats_stop(&run, metronome_no_telemetry(0), 8);
+    assert(bend.take.state == METRONOME_TAKE_CLOSED && !bend.take.frames); /* Start had not reached audio. */
+    practice_stats_receive(&stats, 3, &bend, 200);
+    assert(!stats.summary.bend_target);
+    run = practice_start(METRONOME_ANALYSIS_BENDS);
+    practice_stats_begin(&stats, 4, METRONOME_ANALYSIS_BENDS);
+    double phase = 0;
+    bend_feed(&run, &phase, 220, 220, 0, 85, 1, 0);
+    bend_feed(&run, &phase, 247, 247, 0, 65, 1, 0);
+    const MetronomeTelemetry tracked = practice_poll(&run, 9);
+    assert(tracked.bend.status == METRONOME_BEND_TRACKING);
+    assert(metronome_bend_result(tracked.bend.cents, 200) == 0);
+    bend_feed(&run, &phase, 247, 247, 0, 1, 0, 0);
+    assert(practice_poll(&run, 10).bend.status == METRONOME_BEND_INVALID);
+    bend = stats_stop(&run, metronome_no_telemetry(0), 11);
+    assert(bend.take.state == METRONOME_TAKE_CLOSED && bend.bend.cents == tracked.bend.cents);
+    practice_stats_receive(&stats, 4, &bend, 200);
+    practice_stats_receive(&stats, 4, &bend, 300);
+    assert(stats.summary.bend_target == 200 && stats.summary.bend_cents == tracked.bend.cents);
+    run = practice_start(METRONOME_ANALYSIS_BENDS);
+    practice_stats_begin(&stats, 5, METRONOME_ANALYSIS_BENDS);
+    bend_feed(&run, &phase, 220, 220, 0, 1, 0, 0);
+    bend = stats_stop(&run, metronome_no_telemetry(0), 12);
+    assert(bend.take.state == METRONOME_TAKE_CLOSED && bend.bend.status == METRONOME_BEND_OFF);
+    practice_stats_receive(&stats, 5, &bend, 300);
+    assert(stats.summary.bend_target == 200);
+    /* Both Stop replies lost: the received prefix survives, a late final
+     * cannot repopulate the result after abandonment or reset. */
+    const uint64_t confirmed_frames = stats.summary.frames;
+    practice_stats_begin(&stats, 6, METRONOME_ANALYSIS_BENDS);
+    const MetronomeTelemetry prefix = {.take = {FRAMES, 0, METRONOME_TAKE_ACTIVE}};
+    practice_stats_receive(&stats, 6, &prefix, 300);
+    practice_stats_abandon(&stats);
+    practice_stats_receive(&stats, 6, &bend, 300);
+    assert(stats.summary.frames == confirmed_frames + FRAMES && stats.summary.bend_target == 200);
+    practice_stats_reset(&stats);
+    practice_stats_receive(&stats, 5, &bend, 300);
+    assert(!stats.open && !stats.summary.frames && !stats.summary.bars && !stats.summary.partial);
+    assert(!stats.summary.picking_valid && !stats.summary.bend_target);
+    assert(metronome_same_settings(&settings, &preserved));
+}
+
+static void test_statistics_wire(void)
+{
+    const MetronomeSettings settings = {.config = metronome_pack_config(137, 1, 1, 1, 0, 1),
+                                        .take_id = UINT32_MAX};
+    uint8_t request[METRONOME_REQUEST_BYTES], wire[METRONOME_REPLY_BYTES], restart;
+    uint16_t token;
+    MetronomeSettings decoded;
+    metronome_encode_request(request, &settings, 1, 15);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(restart && token == 15 && metronome_same_settings(&settings, &decoded));
+    assert(request[21] == 0x7f && request[25] == 0x0f);
+    request[25] = 0x10;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[25] = 0x0f;
+    request[16] = 4;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    const MetronomeTelemetry data = {.position = 0, .bpm = 137, .state = METRONOME_PRACTICE,
+                                    .take = {UINT64_MAX, UINT32_MAX, METRONOME_TAKE_ACTIVE}};
+    MetronomeTelemetry readback;
+    metronome_encode_reply(wire, 1, &data, 15);
+    assert(metronome_decode_reply(wire, &settings, 15, &readback));
+    assert(readback.take.frames == UINT64_MAX && readback.take.bars == UINT32_MAX);
+    const uint8_t malformed[][2] = {{14, 4}, {48, METRONOME_TAKE_CLOSED}, {48, METRONOME_TAKE_NONE},
+                                    {48, 0x7f}, {49, 0x80}, {58, 2}, {63, 0x10}};
+    for (unsigned int i = 0; i < sizeof(malformed) / sizeof(*malformed); ++i)
+    {
+        metronome_encode_reply(wire, 1, &data, 15);
+        wire[malformed[i][0]] = malformed[i][1];
+        assert(!metronome_decode_reply(wire, &settings, 15, &readback));
+    }
+}
+
 int main(void)
 {
     test_config();
@@ -1001,6 +1221,9 @@ int main(void)
     test_analysis_wire();
     test_bends();
     test_bend_wire();
-    puts("metronome, practice analysis and protocol tests passed");
+    test_statistics_clock();
+    test_statistics_results();
+    test_statistics_wire();
+    puts("metronome, practice analysis, statistics and protocol tests passed");
     return 0;
 }

@@ -4,7 +4,6 @@
 #include "practice_attack.h"
 #include "practice_bend.h"
 
-#define METRONOME_SAMPLE_RATE PRACTICE_BEND_RATE
 #define METRONOME_MINUTE_SAMPLES (60u * METRONOME_SAMPLE_RATE)
 #define METRONOME_LEASE_SAMPLES ((METRONOME_SAMPLE_RATE * METRONOME_LEASE_MS) / 1000u)
 #define METRONOME_TICK_SAMPLES 512u
@@ -23,6 +22,7 @@ typedef struct
     uint32_t sequence;
     uint32_t revision;
     MetronomeTelemetry data;
+    MetronomeBendTelemetry last_bend; /* Not live UI: keep the last valid measurement until close. */
 } MetronomeSnapshot;
 
 typedef struct
@@ -52,6 +52,9 @@ typedef struct
     uint8_t terminal;
     PracticeAnalysis analysis;
     PracticeBend bend;
+    MetronomeBendTelemetry last_bend;
+    uint64_t active_frames;
+    uint32_t complete_bars;
 } MetronomeEngine;
 
 #define METRONOME_OSC_STEP(hz) (((hz) * 65536u + METRONOME_SAMPLE_RATE / 2u) / METRONOME_SAMPLE_RATE)
@@ -81,6 +84,43 @@ static inline MetronomeTelemetry metronome_ack_telemetry(const MetronomeSnapshot
     return snapshot->data;
 }
 
+/* Control runs outside the audio ISR. Capture the old snapshot and publish
+ * Stop in the same IRQ-masked section: this is the last rendered active block.
+ * Renewals may be in flight, but a different revision cannot close this take. */
+static inline MetronomeTelemetry metronome_stop_telemetry(const MetronomeSnapshot *snapshot,
+                                                          const MetronomeCommand *previous,
+                                                          const MetronomeSettings *stop,
+                                                          const MetronomeTelemetry *cached)
+{
+    MetronomeTelemetry result = metronome_no_telemetry(stop->config);
+    MetronomeSettings stopped = previous->settings;
+    stopped.config &= (uint16_t)~METRONOME_ENABLED;
+    if (!metronome_same_settings(&stopped, stop))
+        return result;
+    if (!(previous->settings.config & METRONOME_ENABLED))
+        return *cached; /* Retry after a lost ACK, even after audio consumes Stop. */
+    if (snapshot->revision != previous->revision)
+    {
+        /* Stop superseded a Start before it reached audio. No frames of
+         * this take were rendered; do not copy any older take's result. */
+        result.take.state = METRONOME_TAKE_CLOSED;
+        return result;
+    }
+    result.take = snapshot->data.take;
+    if (result.take.state == METRONOME_TAKE_ACTIVE)
+    {
+        result.take.state = METRONOME_TAKE_CLOSED;
+        if (stopped.analysis == METRONOME_ANALYSIS_PICKING)
+        {
+            result.analysis = snapshot->data.analysis;
+            result.analysis.signal = 0;
+        }
+        if (stopped.analysis == METRONOME_ANALYSIS_BENDS)
+            result.bend = snapshot->last_bend;
+    }
+    return result;
+}
+
 static inline void metronome_set_bpm(MetronomeEngine *engine, uint16_t config, uint8_t bpm)
 {
     engine->bpm = bpm;
@@ -101,7 +141,10 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
     {
         const uint8_t previous = engine->command.settings.analysis;
         if (previous == METRONOME_ANALYSIS_BENDS || command->settings.analysis == METRONOME_ANALYSIS_BENDS)
+        {
             practice_bend_reset(&engine->bend);
+            engine->last_bend = (MetronomeBendTelemetry){0};
+        }
         if (previous == METRONOME_ANALYSIS_PICKING || previous == METRONOME_ANALYSIS_DYNAMICS)
             engine->analysis = (PracticeAnalysis){0};
     }
@@ -123,6 +166,8 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
             engine->cycle_step = 0;
+            engine->active_frames = 0;
+            engine->complete_bars = 0;
             engine->sound = metronome_sound(config);
             engine->oscillator_step = steps[engine->sound];
             engine->lead_in_left = training->lead_in;
@@ -272,12 +317,15 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     if (!frames)
         return;
     engine->lease_samples -= frames;
-    const uint8_t training = metronome_has_training(&engine->command.settings.training);
     const uint8_t mode = engine->command.settings.analysis;
     const uint8_t attacks = mode == METRONOME_ANALYSIS_PICKING || mode == METRONOME_ANALYSIS_DYNAMICS;
     PracticeAnalysis *analysis = &engine->analysis;
     if (mode == METRONOME_ANALYSIS_BENDS)
+    {
         practice_bend_block(&engine->bend, muted ? NULL : codec_input, frames);
+        if (engine->bend.data.status == METRONOME_BEND_TRACKING)
+            engine->last_bend = engine->bend.data;
+    }
     if (attacks && !codec_input)
     {
         /* No measurement from this block. Discard a partial peak and prime
@@ -296,6 +344,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     const uint32_t early_start = METRONOME_MINUTE_SAMPLES - match * engine->increment;
     const uint32_t early_on_start = METRONOME_MINUTE_SAMPLES - on_time * engine->increment;
 
+    uint32_t active_frames = 0;
     while (frames--)
     {
         if (attacks)
@@ -332,8 +381,14 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         stereo += 2;
         /* The first frame at the first practice downbeat counts; lead-in
          * frames do not. The first frame at the deadline is not generated. */
-        if (training && !engine->lead_in_left)
+        if (!engine->lead_in_left)
         {
+            ++active_frames;
+            /* Count on the last frame of the bar, even if Stop or the
+             * duration deadline prevents the following downbeat. */
+            if (mode != METRONOME_ANALYSIS_BENDS && engine->next_pulse == 0 &&
+                engine->phase >= METRONOME_MINUTE_SAMPLES && engine->complete_bars != UINT32_MAX)
+                ++engine->complete_bars;
             if (engine->timed_target)
                 ++engine->timed_elapsed;
             if (engine->practice_left && --engine->practice_left == 0)
@@ -344,6 +399,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             }
         }
     }
+    engine->active_frames += active_frames;
     if (mode == METRONOME_ANALYSIS_BENDS && !engine->lease_samples)
         practice_bend_reset(&engine->bend);
     if (attacks)
@@ -353,7 +409,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         else
             analysis->data.signal = analysis->detector.signal_hold != 0;
     }
-    if ((training || mode) && !engine->lease_samples && !engine->terminal)
+    if (!engine->lease_samples && !engine->terminal)
         engine->terminal = METRONOME_EXPIRED;
 }
 
@@ -368,17 +424,24 @@ static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand
 static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine)
 {
     uint16_t config = engine->command.settings.config;
-    MetronomeSnapshot snapshot = {engine->command.sequence, engine->command.revision, metronome_no_telemetry(config)};
+    MetronomeSnapshot snapshot = {engine->command.sequence, engine->command.revision, metronome_no_telemetry(config),
+                                 engine->last_bend};
     if (config & METRONOME_ENABLED)
     {
         if (!engine->lease_samples)
         {
             snapshot.data.state = engine->terminal ? engine->terminal : METRONOME_EXPIRED;
             snapshot.data.bpm = engine->bpm;
+            if (snapshot.data.state == METRONOME_COMPLETE)
+                snapshot.data.take = (MetronomeTake){engine->active_frames, engine->complete_bars,
+                                                    METRONOME_TAKE_COMPLETE};
+            else
+                snapshot.data.take.state = METRONOME_TAKE_EXPIRED;
         }
         else if (engine->position != METRONOME_POSITION_INVALID)
         {
             snapshot.data.state = engine->lead_in_left ? METRONOME_LEAD_IN : METRONOME_PRACTICE;
+            snapshot.data.take = (MetronomeTake){engine->active_frames, engine->complete_bars, METRONOME_TAKE_ACTIVE};
             snapshot.data.position = engine->position;
             snapshot.data.cycle_step = engine->cycle_step;
             snapshot.data.bpm = engine->bpm;

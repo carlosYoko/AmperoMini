@@ -9,7 +9,7 @@
 #include "metronome_engine.h"
 #include "spi_audio_master.h"
 
-#if METRONOME_SAMPLE_RATE != SAMP_FREQ_44_1KHZ
+#if METRONOME_SAMPLE_RATE != SAMP_FREQ_44_1KHZ || METRONOME_SAMPLE_RATE != PRACTICE_BEND_RATE
 #error Metronome sample rate must match the codec rate
 #endif
 #if AUDIO_HALF_FRAME_LEN > PRACTICE_BEND_MAX_BLOCK
@@ -23,15 +23,27 @@ static volatile MetronomeCommand metronome_publication;
 static volatile MetronomeSnapshot metronome_audio_status;
 static MetronomeEngine metronome_engine;
 
-/* Called by the control parser after validating the complete request. */
+/* Foreground control parser, never an interrupt. Cache the exact Stop
+ * boundary for a retry without holding up audio or waiting for another block. */
 void metronome_set_config(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data)
 {
+    static MetronomeTelemetry stop_reply;
     uint32_t primask = DisableGlobalIRQ();
-    MetronomeCommand requested = metronome_publish(metronome_publication, settings, restart);
+    MetronomeCommand previous = metronome_publication;
+    MetronomeCommand requested = metronome_publish(previous, settings, restart);
     MetronomeSnapshot snapshot = metronome_audio_status;
     metronome_publication = requested;
     EnableGlobalIRQ(primask);
-    *data = metronome_ack_telemetry(&snapshot, &requested);
+    if (settings->config & METRONOME_ENABLED)
+    {
+        stop_reply = metronome_no_telemetry(0);
+        *data = metronome_ack_telemetry(&snapshot, &requested);
+    }
+    else
+    {
+        stop_reply = metronome_stop_telemetry(&snapshot, &previous, settings, &stop_reply);
+        *data = stop_reply;
+    }
 }
 
 __IO int audio_ready_flag = 0;
