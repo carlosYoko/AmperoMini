@@ -1,0 +1,42 @@
+# Build GNU experimental
+
+Fork no oficial, no respaldado ni mantenido por Hotone. Este build no ha sido probado en una pedalera; un paquete válido no demuestra arranque ni audio.
+
+## Fuentes y dependencias
+
+- Base oficial: [`0bed647`](https://github.com/hotonelabs/AmperoMini/commit/0bed647f6ffe73e432c6f9943b2d6a2b98285483).
+- Adaptaciones GNU: [`746ec3b`](https://github.com/maestun/AmperoMini/commit/746ec3bb4808024b95d112fa2260dc7088affc60) de `maestun/feat/posix-build`. Se importó su delta técnico (`16c03c4` en este fork), no su documentación ni sus ramas funcionales. No incluye nuevos efectos, MIDI ampliado, snapshots ni la optimización posterior `fast_mem.S`.
+- Ubuntu 24.04 `linux/amd64`, digest y versiones de paquetes fijados en [`Tools/Dockerfile.gnu`](../Tools/Dockerfile.gnu): GCC 13.2.1, GNU Binutils 2.42, newlib 4.4.0, GNU Make 4.3 y Python 3.12.3.
+
+Las tres bibliotecas son idénticas a las de la base oficial y maestun. El Makefile conserva los archivos originales `.lib` y genera las copias normalizadas en `Build/gcc/libs/`.
+
+| Archivo | SHA-256 |
+| --- | --- |
+| `Components/Tuner/tunerlib3.lib` | `4400b7d44c912c87f4c0b4971594385148163853a3003248cdf7e36c12cf3c57` |
+| `SDK/CMSIS/Lib/ARM/arm_cortexM7lfsp_math.lib` | `51e3dfd1bb9a6c7e0d21c844b25ede36a345635da5ec409e639a5f606a15be74` |
+| `SDK/middleware/emwin/emWin_library/emWin_M4F.lib` | `8775ff2ae296e400bcb17a3fa2676e18399c2dccb886dc00f5dd195b5e82d3c5` |
+
+## Compilar y empaquetar
+
+Desde la raíz, en Bash (incluido Git Bash):
+
+```bash
+set -o pipefail
+docker build --platform linux/amd64 -t ampero-mini-gnu:noble - < Tools/Dockerfile.gnu
+git archive HEAD | MSYS_NO_PATHCONV=1 docker run --pull=never --network none \
+    --cap-drop ALL --security-opt no-new-privileges -w /src -i \
+    --name ampero-mini-gnu-build ampero-mini-gnu:noble bash -euc '
+  tar --no-same-owner -xf -
+  make -j"$(nproc)" dsp mcu
+  make test
+  make pack PACK_ARGS="--version B2.2 --output /tmp/AmperoMini-GNU-B2.2.bin"
+'
+```
+
+`git archive HEAD` toma solo archivos comprometidos. El empaquetador refresca `Tools/Bin/Main{MCU,DSP}.bin` dentro del contenedor, no en el clon. Los ELF y mapas quedan allí en `Main{MCU,DSP}/Project/Build/gcc/`. El contenedor queda detenido con el paquete; para repetir, usa otro nombre o elimina tu contenedor de build anterior.
+
+## Validación de la base
+
+Ambos núcleos compilaron y enlazaron, y pasaron los tres tests del empaquetador. El paquete experimental `B2.2` de 7 601 524 bytes dio el mismo SHA-256 que el paquete generado por separado desde `746ec3b` con las mismas herramientas y argumentos: `140a67784a396b47930a6b42b06e29177e7b3e149b68eef6aab3fac268b7691e`. Se comprobaron la cabecera `FRMW`, su checksum, la tabla de segmentos y el contenido frente a los binarios y recursos usados en el build. No se realizó prueba en hardware ni se publicó el binario.
+
+Antes de distribuir un binario: conservar la [licencia no comercial de Hotone](../LICENSE) y los avisos aplicables, identificar cambios y facilitar la fuente correspondiente. Verificar los términos de redistribución aplicables a las bibliotecas enlazadas; en particular, el aviso de emWin 5.38 remite a términos de NXP y no basta por sí solo para confirmar que este binario se pueda redistribuir.
