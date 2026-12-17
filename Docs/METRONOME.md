@@ -4,9 +4,9 @@ Open **Global → Practice Lab** (**General → Lab de práctica** in Spanish). 
 
 | Available now | Not yet available |
 | --- | --- |
-| **Metronome**, **Speed Trainer**, **Speed Bursts**, **Silent Click** | Picking Coach, Exercises, Bend Trainer, Dynamics, Statistics |
+| **Metronome**, **Speed Trainer**, **Speed Bursts**, **Exercises**, **Silent Click** | Picking Coach, Bend Trainer, Dynamics, Statistics |
 
-The remaining modes appear as disabled tiles labeled **Not yet available** (**Aún no disponible**). They do not open screens, generate audio, or show simulated measurements. Practice Lab does not change stock tuner behavior or assign footswitches.
+The four future modes appear as disabled tiles labeled **Not yet available** (**Aún no disponible**). They do not open screens, generate audio, or show simulated measurements. Practice Lab does not change stock tuner behavior or assign footswitches.
 
 ## Shared controls
 

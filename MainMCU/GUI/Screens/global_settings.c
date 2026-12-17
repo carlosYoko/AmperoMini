@@ -68,6 +68,7 @@ static MetronomeProfile metronomeProfiles[PRACTICE_SILENT_CLICK + 1] = {
 		.training = {.mode = METRONOME_RAMP_MEASURES, .interval = 4, .step = 3}},
 	[PRACTICE_SPEED_BURSTS] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_BURSTS, .rest_index = 1}},
+	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}}
 };
@@ -76,7 +77,7 @@ static uint8_t metronomeMode;
 static int PracticeTileAvailable(int tile)
 {
 	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS ||
-		tile == PRACTICE_SILENT_CLICK;
+		tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK;
 }
 
 /* A picker choice updates only the draft until Apply (for training fields). */
@@ -853,6 +854,20 @@ static void DrawMetronomeHeader(void)
 
 static const GUI_RECT practiceTabRect = {407, 158, 775, 404};
 
+static void DrawPracticeTab(void)
+{
+	const GUI_RECT *r = &practiceTabRect;
+	const char *const *tab = practiceTabs[metronomeProfiles[PRACTICE_EXERCISES].exercise];
+	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+	GUI_FillRoundedRect(r->x0, r->y0, r->x1, r->y1, 14);
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawRoundedRect(r->x0, r->y0, r->x1, r->y1, 14);
+	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+	GUI_SetFont(GUI_FONT_8X16X2X2);
+	for (int row = 0; row < 6; ++row)
+		GUI_DispStringAt(tab[row], r->x0 + 32, r->y0 + 22 + 34 * row);
+}
+
 static void LocalizeMetronomePanel(WM_HWIN window)
 {
 	const MetronomeStrings *s = MetronomeText();
@@ -925,6 +940,8 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 	}
 	case WM_PAINT:
 		DrawMetronomeHeader();
+		if (metronomeMode == PRACTICE_EXERCISES)
+			DrawPracticeTab();
 		break;
 	case WM_NOTIFY_PARENT:
 		if (message->Data.v != WM_NOTIFICATION_RELEASED)
