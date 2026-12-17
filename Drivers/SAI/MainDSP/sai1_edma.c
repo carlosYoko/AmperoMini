@@ -302,7 +302,7 @@ static void Write_I2S_Data(int32_t *Data, uint32_t len)
 	}	
 }
 
-static void Read_I2S_Data(int32_t *Data, uint32_t len)
+static uint8_t Read_I2S_Data(int32_t *Data, uint32_t len)
 {
 	int32_t temp;
 	if(((Write_SAI1_DataBuffw>=Read_SAI1_DataBuffr)?
@@ -322,6 +322,7 @@ static void Read_I2S_Data(int32_t *Data, uint32_t len)
 			if(Read_SAI1_DataBuffr>=(sizeof(I2S_DataBuff_SAI1)>>2))
 				Read_SAI1_DataBuffr=0;
 		}
+		return 1;
 	}
 	else
 	{
@@ -336,6 +337,7 @@ static void Read_I2S_Data(int32_t *Data, uint32_t len)
 				Read_SAI1_DataBuffr=0;
 		}
 	}
+	return 0; /* The zero-filled underrun is not a guitar measurement. */
 }
 
 void AudioINHandler(uint8_t Flag)
@@ -373,22 +375,23 @@ void AudioOUTHandler(uint8_t Flag)
 				  (int32_t *)(&I2SAudioOUTBuff[0]);
 
 	{
+		uint8_t input_valid;
 		if(Flag == 0)
 		{
-			Read_I2S_Data((int32_t *)I2S_DMA_rec_buff1a, AudioConfigStatic.FrameSize);
+			input_valid = Read_I2S_Data((int32_t *)I2S_DMA_rec_buff1a, AudioConfigStatic.FrameSize);
 
 			Read_SAI2_IN_Data((int32_t *)I2S_DMA_rec_buff3a, AudioConfigStatic.FrameSize);
 			__NOP();
 		}
 		else
 		{
-			Read_I2S_Data((int32_t *)I2S_DMA_rec_buff1b, AudioConfigStatic.FrameSize);
+			input_valid = Read_I2S_Data((int32_t *)I2S_DMA_rec_buff1b, AudioConfigStatic.FrameSize);
 
 			Read_SAI2_IN_Data((int32_t *)I2S_DMA_rec_buff3b, AudioConfigStatic.FrameSize);
 			__NOP();
 		}
 
-		I2S1_receive_ISR(Flag);
+		I2S1_receive_ISR(Flag, input_valid);
 
 		if(Flag == 0)
 		{

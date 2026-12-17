@@ -6,6 +6,11 @@
 #include "app.h"
 #include "lpspi1_dma_slave.h"
 
+#if METRONOME_REQUEST_BYTES > MIDI_BUFF_MAX - MIDI_HEAD_SIZE - MIDI_TAIL_SIZE || \
+    METRONOME_REPLY_BYTES > MIDI_BUFF_MAX - MIDI_HEAD_SIZE - MIDI_TAIL_SIZE
+#error Metronome payload must fit in the control packet
+#endif
+
 sys_param_struct _param;
 
 algorithm_list_struct algorithm_list[ALGOR_TYPE_NUM];
@@ -82,7 +87,8 @@ void init_param(void)
 
 __IO uint16_t tmp_check;
 
-void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_data, uint8_t ack)
+static void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_data,
+                            uint8_t ack, const MetronomeTelemetry *metronome_data, uint16_t metronome_token)
 {
     uint16_t algor_type = 0;
     uint16_t algor = 0;
@@ -133,6 +139,9 @@ void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_d
         case ADDR_SET_GLOBAL_EQ:
         case ADDR_SET_PAL_POSITION:
             send_data[count++] = ack;
+            break;
+        case ADDR_SET_METRONOME:
+            metronome_encode_reply(send_data + count, ack, metronome_data, metronome_token);
             break;
         case ADDR_CHECK_DRUM_PIN:            
             tmp_state = (uint16_t)rec_data[count++] & 0x0000000f;
@@ -590,6 +599,9 @@ void MIDI_write_msg(uint32_t addr, __IO uint8_t *data, uint16_t size)
 void MIDI_parse(void)
 {
     uint8_t cmd = 0;
+    uint8_t ack = 1;
+    MetronomeTelemetry metronome_data = metronome_no_telemetry(0);
+    uint16_t metronome_token = 0;
     uint32_t addr = 0;
     uint16_t size = 0;
     uint16_t check = 0;
@@ -628,7 +640,10 @@ void MIDI_parse(void)
     size = (uint16_t)MIDI_rec.buff[13] & 0x0000000f;   
     size |= ((uint16_t)MIDI_rec.buff[14] << 4) & 0x000000f0;   
     size |= ((uint16_t)MIDI_rec.buff[15] << 8) & 0x00000f00;   
-    size |= ((uint16_t)MIDI_rec.buff[16] << 12) & 0x0000f000;   
+    size |= ((uint16_t)MIDI_rec.buff[16] << 12) & 0x0000f000;
+
+    if (addr == ADDR_SET_METRONOME && (cmd != MIDI_REQUEST_DATA || MIDI_PACK_SIZE(size) != MIDI_BUFF_MAX))
+        goto _FAIL;
 
     for(int i = 0 ; i < (MIDI_PACK_SIZE(size) - MIDI_TAIL_SIZE) ; i++)
     {
@@ -651,8 +666,18 @@ void MIDI_parse(void)
     MIDI_rec.counter = 0;  
     MIDI_rec.timeout = 0;  
 
+    /* Publish before acknowledging, rather than queueing an unvalidated setter. */
+    if (addr == ADDR_SET_METRONOME)
+    {
+        MetronomeSettings settings;
+        uint8_t restart;
+        ack = metronome_decode_request(MIDI_rec.buff + MIDI_HEAD_SIZE, &settings, &restart, &metronome_token);
+        if (ack)
+            metronome_set_config(&settings, restart, &metronome_data);
+    }
+
     memset((void*)MIDI_send.buff, 0, MIDI_BUFF_MAX);
-    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, 1);
+    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, ack, &metronome_data, metronome_token);
 
     MIDI_send.timeout= 500*100;
 
@@ -662,7 +687,8 @@ void MIDI_parse(void)
 		goto _FAIL;
 	}
 
-    MIDI_write_msg(addr, &MIDI_rec.buff[MIDI_HEAD_SIZE], size); 
+    if (addr != ADDR_SET_METRONOME)
+        MIDI_write_msg(addr, &MIDI_rec.buff[MIDI_HEAD_SIZE], size);
     return;
 
 _FAIL:

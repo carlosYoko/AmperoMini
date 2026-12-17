@@ -48,4 +48,8 @@ Ambos núcleos compilaron y enlazaron, y pasaron los tres tests del empaquetador
 
 - `B2.2.9` (`adcc0e0`): el usuario confirmó en la pedalera que funciona el audio, se puede apagar y encender el CAB desde la pantalla y `Global → Metronome → Back` funciona. El panel está vacío: todavía no genera clic. Esta prueba fue directamente con `B2.2.9`; no se instaló `B2.2.8` por separado.
 
+- **General → Pantalla:** el despachador táctil de General escribía a través de un `WM_MESSAGE *` estático nulo antes de enviar el gesto a emWin. Ahora usa un mensaje local inicializado y sólo lo envía a la ventana activa. `python3 Tools/tests/check_global_touch.py` (con un compilador C nativo) prueba los tres controles de Pantalla, los límites del arrastre y el caso de ventana inactiva con UBSan. Queda por comprobar en la pedalera: cambiar varias veces modo de pantalla, idioma y tema, sin pantalla negra, y regresar a Practice Lab en ES/EN.
+
+Para el nuevo metrónomo, consulta los [controles y la prueba del motor de audio](METRONOME.md).
+
 Antes de distribuir un binario: conservar la [licencia no comercial de Hotone](../LICENSE) y los avisos aplicables, identificar cambios y facilitar la fuente correspondiente. Verificar los términos de redistribución aplicables a las bibliotecas enlazadas; en particular, el aviso de emWin 5.38 remite a términos de NXP y no basta por sí solo para confirmar que este binario se pueda redistribuir.

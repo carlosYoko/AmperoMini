@@ -11,6 +11,7 @@
 #include "config.h"
 #include "MemoryAllocationFunDeclar.h"
 #include "lpspi1_dma_master.h"
+#include "../../Components/Metronome/metronome_config.h"
 #include "time.h" 
 
 typedef struct{
@@ -136,6 +137,7 @@ uint8_t ADSP_GetInputGain(uint16_t *Gain);
 uint8_t ADSP_SetInputGain(uint16_t Gain);
 
 uint8_t ADSP_SetDrumBPM(uint16_t bpm);
+uint8_t ADSP_SetMetronome(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data);
 
 uint8_t ADSP_GetLoopPlayVol(uint16_t *LoopVol);
 uint8_t ADSP_SetLoopPlayVol(uint16_t LoopVol);

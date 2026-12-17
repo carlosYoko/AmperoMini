@@ -254,7 +254,22 @@ void ReceiveIsrProcess(void)
 	lpspiState = 0;
 }
 
-uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag)
+/* Release the bus and abort both DMA requests before a bounded exchange retries. */
+static void AbortControlTransfer(void)
+{
+	LPSPI_DisableDMA(LPSPI1, kLPSPI_RxDmaEnable | kLPSPI_TxDmaEnable);
+	DMA0->CERQ = DMA_CERQ_CERQ(2);
+	DMA0->CERQ = DMA_CERQ_CERQ(18);
+	LPSPI_Enable(LPSPI1, false);
+	LPSPI_CS_SET();
+	LPSPI_FlushFifo(LPSPI1, true, true);
+	DMA0->CINT = 2; DMA0->CERR = 2; DMA0->CDNE = 2;
+	DMA0->CINT = 18; DMA0->CERR = 18; DMA0->CDNE = 18;
+	lpspiState = 0;
+}
+
+static uint8_t SendDataWithin(uint8_t *data, uint32_t len, uint8_t flag,
+                              uint32_t started, uint32_t timeout_ms)
 {
 	static uint16_t DummyVal;
 
@@ -263,9 +278,11 @@ uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag)
 		uint32_t Time1 = GetSysTime();
 		while(1)
 		{
+			if (timeout_ms && GetSysTime() - started >= timeout_ms)
+				return 1;
 			if((LPSPI_IO_SLAVE_FLAG_READ() == 1))
 				break;
-			if((GetSysTime() - Time1) > 50)
+			if(!timeout_ms && (GetSysTime() - Time1) > 50)
 			{
 				__NOP();
 			  return 1;
@@ -296,7 +313,12 @@ uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag)
 			uint32_t Time1 = GetSysTime();
 			while(lpspiState == 1)
 			{
-				if((GetSysTime() - Time1)>1000)
+				if (timeout_ms && GetSysTime() - started >= timeout_ms)
+				{
+					AbortControlTransfer();
+					return 1;
+				}
+				if(!timeout_ms && (GetSysTime() - Time1)>1000)
 				{
 					lpspiState = 0;
 					return 1;
@@ -315,7 +337,8 @@ uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag)
 		return 1;
 }
 
-uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag)
+static uint8_t ReceiveDataWithin(uint8_t *data, uint32_t len, uint8_t flag,
+                                 uint32_t started, uint32_t timeout_ms)
 {
 	uint8_t _err = 0;
 	if(lpspiState == 0)
@@ -323,9 +346,11 @@ uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag)
 		uint32_t Time1 = GetSysTime();
 		while(1)
 		{
+			if (timeout_ms && GetSysTime() - started >= timeout_ms)
+				return 1;
 			if((LPSPI_IO_SLAVE_FLAG_READ() == 0))
 				break;
-			if((GetSysTime() - Time1) > 50)
+			if(!timeout_ms && (GetSysTime() - Time1) > 50)
 			{
 				__NOP();
 			    _err = 1;
@@ -355,7 +380,12 @@ uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag)
 			uint32_t Time1 = GetSysTime();
 			while(lpspiState == 1)
 			{
-				if((GetSysTime() - Time1)>1000)
+				if (timeout_ms && GetSysTime() - started >= timeout_ms)
+				{
+					AbortControlTransfer();
+					return 1;
+				}
+				if(!timeout_ms && (GetSysTime() - Time1)>1000)
 				{
 					lpspiState = 0;
 					return 1;
@@ -373,4 +403,23 @@ uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag)
 	}
 	else
 		return 1;
+}
+
+uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag)
+{
+	return SendDataWithin(data, len, flag, 0, 0);
+}
+
+uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag)
+{
+	return ReceiveDataWithin(data, len, flag, 0, 0);
+}
+
+uint8_t ExchangeControlData(uint8_t *tx, uint8_t *rx, uint32_t len, uint32_t timeout_ms)
+{
+	/* One deadline for both ready handshakes and both DMA transfers. */
+	uint32_t started = GetSysTime();
+	if (SendDataWithin(tx, len, 1, started, timeout_ms))
+		return 1;
+	return ReceiveDataWithin(rx, len, 1, started, timeout_ms);
 }

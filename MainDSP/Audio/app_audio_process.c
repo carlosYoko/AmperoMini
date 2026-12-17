@@ -6,7 +6,45 @@
 #include "app.h"
 
 #include "audio_pendsv.h"
+#include "metronome_engine.h"
 #include "spi_audio_master.h"
+
+#if METRONOME_SAMPLE_RATE != SAMP_FREQ_44_1KHZ || METRONOME_SAMPLE_RATE != PRACTICE_BEND_RATE
+#error Metronome sample rate must match the codec rate
+#endif
+#if AUDIO_HALF_FRAME_LEN > PRACTICE_BEND_MAX_BLOCK
+#error Bend estimator budget must cover one codec callback
+#endif
+
+/* The control parser and audio ISR exchange coherent mailbox snapshots.
+ * Mask interrupts only for the small reads/writes; never for audio rendering.
+ */
+static volatile MetronomeCommand metronome_publication;
+static volatile MetronomeSnapshot metronome_audio_status;
+static MetronomeEngine metronome_engine;
+
+/* Foreground control parser, never an interrupt. Cache the exact Stop
+ * boundary for a retry without holding up audio or waiting for another block. */
+void metronome_set_config(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data)
+{
+    static MetronomeTelemetry stop_reply;
+    uint32_t primask = DisableGlobalIRQ();
+    MetronomeCommand previous = metronome_publication;
+    MetronomeCommand requested = metronome_publish(previous, settings, restart);
+    MetronomeSnapshot snapshot = metronome_audio_status;
+    metronome_publication = requested;
+    EnableGlobalIRQ(primask);
+    if (settings->config & METRONOME_ENABLED)
+    {
+        stop_reply = metronome_no_telemetry(0);
+        *data = metronome_ack_telemetry(&snapshot, &requested);
+    }
+    else
+    {
+        stop_reply = metronome_stop_telemetry(&snapshot, &previous, settings, &stop_reply);
+        *data = stop_reply;
+    }
+}
 
 __IO int audio_ready_flag = 0;
 
@@ -457,7 +495,7 @@ __IO int32_t I2S_DMA_rec_buff3a[AUDIO_FRAME_LEN];
 __IO int32_t I2S_DMA_send_buff3b[AUDIO_FRAME_LEN];
 __IO int32_t I2S_DMA_rec_buff3b[AUDIO_FRAME_LEN];
 
-void I2S1_receive_ISR(int i2s_rec_cont)
+void I2S1_receive_ISR(int i2s_rec_cont, uint8_t input_valid)
 {   
     static float old_global_vol = 0.0f;
     __IO int32_t *I2S_DMA_send_buff1 = NULL;
@@ -473,8 +511,10 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     }
     drum_process(audio_send_buff1);
 
-    volume_control_float(audio_send_buff1, &old_global_vol, pow2_5[_param.global_vol]);
-
+    /* Codec only: the wet/USB/looper buffers are not touched by the click. */
+    uint32_t primask = DisableGlobalIRQ();
+    MetronomeCommand command = metronome_publication;
+    EnableGlobalIRQ(primask);
     if(i2s_rec_cont==0)
     {   
         I2S_DMA_send_buff1 = I2S_DMA_send_buff1a;
@@ -488,10 +528,27 @@ void I2S1_receive_ISR(int i2s_rec_cont)
         I2S_DMA_send_buff3 = I2S_DMA_send_buff3b;
     }
 
+    const uint8_t click_muted = _param.work_state == WORK_STATE_MUTE || _param.global_vol == 0 ||
+                               _param.output_gradual_step == GRADUAL_STEP_PRE_MUTE ||
+                               _param.output_gradual_step == GRADUAL_STEP_MUTE ||
+                               _param.output_gradual_step == GRADUAL_STEP_POST_MUTE;
+    /* AudioINHandler copies the physical codec RX slot 1 to both entries of
+     * this buffer, before input gain, fades, effects or USB/looper routing. */
+    const uint8_t analyze = command.settings.analysis && input_valid && !click_muted && !audio_ready_flag &&
+                            _param.input_gradual_step == GRADUAL_STEP_NORMAL &&
+                            _param.output_gradual_step == GRADUAL_STEP_NORMAL;
+    metronome_process_block(&metronome_engine, &command, audio_send_buff1,
+                            analyze ? I2S_DMA_rec_buff1 : NULL, AUDIO_HALF_FRAME_LEN, click_muted);
+    volume_control_float(audio_send_buff1, &old_global_vol, pow2_5[_param.global_vol]);
+
     for(int i = 0 ; i < AUDIO_FRAME_LEN ; i++)
     {             
         I2S_DMA_send_buff1[i] = audio_send_buff1[i];
     }
+    MetronomeSnapshot snapshot = metronome_snapshot(&metronome_engine);
+    primask = DisableGlobalIRQ();
+    metronome_audio_status = snapshot;
+    EnableGlobalIRQ(primask);
 
     memcpy_words((void *)I2S_DMA_send_buff3, (void *)audio_send_buff3, AUDIO_FRAME_LEN);
 
