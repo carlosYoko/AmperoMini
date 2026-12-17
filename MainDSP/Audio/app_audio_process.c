@@ -12,6 +12,9 @@
 #if METRONOME_SAMPLE_RATE != SAMP_FREQ_44_1KHZ
 #error Metronome sample rate must match the codec rate
 #endif
+#if AUDIO_HALF_FRAME_LEN > PRACTICE_BEND_MAX_BLOCK
+#error Bend estimator budget must cover one codec callback
+#endif
 
 /* The control parser and audio ISR exchange coherent mailbox snapshots.
  * Mask interrupts only for the small reads/writes; never for audio rendering.

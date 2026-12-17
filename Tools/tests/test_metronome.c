@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -277,7 +278,8 @@ static void test_training_wire(void)
     MetronomeSettings settings = {metronome_pack_config(80, 1, 1, 1, 1, 1),
                                   {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}, {0}, 0};
     MetronomeSettings decoded;
-    MetronomeTelemetry data = {3600, 7, METRONOME_LEAD_IN, 80, 4, 0, {0}};
+    MetronomeTelemetry data = {.remaining_seconds = 3600, .position = 7, .state = METRONOME_LEAD_IN,
+                               .bpm = 80, .lead_in_bar = 4};
     MetronomeTelemetry readback;
     uint8_t restart;
     uint16_t token;
@@ -285,9 +287,9 @@ static void test_training_wire(void)
     volatile uint8_t reply[METRONOME_REPLY_BYTES];
     /* The payload byte layout is fixed and independent of C struct padding. */
     const uint8_t request_bytes[METRONOME_REQUEST_BYTES] =
-        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 3, 0, 0, 0, 0};
+        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 4, 0, 0, 0, 0};
     const uint8_t reply_bytes[METRONOME_REPLY_BYTES] =
-        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 3, 0};
+        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 4, [47] = 2};
     metronome_encode_request(request, &settings, 1, 0x12b5);
     for (unsigned int i = 0; i < sizeof(request); ++i)
         assert(request[i] == request_bytes[i]);
@@ -342,7 +344,7 @@ static void test_training_wire(void)
 
     settings.config |= METRONOME_ENABLED;
     settings.training.max_bpm = 100;
-    data = (MetronomeTelemetry){12, 0, METRONOME_PRACTICE, 100, 0, 0, {0}};
+    data = (MetronomeTelemetry){.remaining_seconds = 12, .state = METRONOME_PRACTICE, .bpm = 100};
     assert(metronome_valid_telemetry(&settings, &data));
     data.bpm = 101;
     assert(!metronome_valid_telemetry(&settings, &data));
@@ -789,6 +791,185 @@ static void test_analysis_wire(void)
     assert(!run.engine.lease_samples && !run.engine.analysis.data.count);
 }
 
+/* A phase-continuous synthetic input; channel 1 is deliberately different.
+ * Renewals may be irregular without resetting capture or changing its base. */
+static void bend_feed(PracticeRun *run, double *phase, double from, double to, double harmonic,
+                      unsigned int blocks, uint8_t valid, uint8_t mute)
+{
+    uint32_t noise = 0x984652afu;
+    for (unsigned int block = 0; block < blocks; ++block)
+    {
+        int32_t in[2 * FRAMES], out[2 * FRAMES];
+        for (unsigned int i = 0; i < FRAMES; ++i)
+        {
+            double hz = from + (to - from) * (block * FRAMES + i) / (blocks * FRAMES);
+            *phase += hz * (6.283185307179586 / METRONOME_SAMPLE_RATE);
+            if (*phase >= 6.283185307179586)
+                *phase -= 6.283185307179586;
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            double signal = hz > 0 ? 420000.0 * (sin(*phase) + harmonic * sin(2 * *phase + 0.6) +
+                                                  0.18 * sin(3 * *phase)) : 0;
+            if (hz < 0) /* Broadband, above the silence gate, not periodic. */
+                signal = ((int32_t)(noise & 0x7fffu) - 16384) * 70;
+            in[i * 2u] = (int32_t)signal + (int32_t)(noise & 511u) - 256;
+            in[i * 2u + 1u] = i & 1u ? 2500000 : 0;
+            out[i * 2u] = -123456;
+            out[i * 2u + 1u] = 234567;
+        }
+        metronome_process_block(&run->engine, &run->command, out, valid ? in : NULL, FRAMES, mute);
+        for (unsigned int i = 0; i < FRAMES; ++i)
+            assert(out[2 * i] == -123456 && out[2 * i + 1] == 234567); /* Never click or alter audio. */
+        run->frame += FRAMES;
+    }
+}
+
+static void assert_bend(PracticeRun *run, uint16_t base, int cents, int result)
+{
+    MetronomeBendTelemetry bend = practice_poll(run, 31).bend;
+    assert(bend.status == METRONOME_BEND_TRACKING && bend.base_decihz == base);
+    assert(bend.cents >= cents - 5 && bend.cents <= cents + 5);
+    assert(metronome_bend_result(bend.cents, METRONOME_BEND_DEFAULT_TARGET) == result);
+}
+
+static void test_bends(void)
+{
+    const double notes[] = {73.42, 82.41, 110.0, 196.0, 329.63, 440.0, 880.0, 1160.0};
+    for (unsigned int i = 0; i < sizeof(notes) / sizeof(notes[0]); ++i)
+    {
+        PracticeRun run = practice_start(METRONOME_ANALYSIS_BENDS);
+        double phase = 0.1;
+        /* Dominant octave harmonic on the low and middle strings. */
+        bend_feed(&run, &phase, notes[i], notes[i], i < 6 ? 4.5 : 0.0, 55, 1, 0);
+        MetronomeBendTelemetry data = practice_poll(&run, 30).bend;
+        assert(!data.base_decihz && data.status == METRONOME_BEND_CAPTURING);
+        bend_feed(&run, &phase, notes[i], notes[i], i < 6 ? 4.5 : 0.0, 30, 1, 0);
+        data = practice_poll(&run, 31).bend;
+        assert(data.status == METRONOME_BEND_TRACKING);
+        assert(fabs(data.base_decihz / 10.0 - notes[i]) < notes[i] * 0.0025);
+    }
+
+    PracticeRun run = practice_start(METRONOME_ANALYSIS_BENDS);
+    double phase = 0;
+    bend_feed(&run, &phase, -1, -1, 0, 85, 1, 0);
+    MetronomeBendTelemetry data = practice_poll(&run, 32).bend;
+    assert(data.status == METRONOME_BEND_UNRELIABLE && !data.base_decihz);
+    bend_feed(&run, &phase, 196, 275, 1, 100, 1, 0);
+    assert(!practice_poll(&run, 33).bend.base_decihz); /* Moving pitch is not a base. */
+    const double note = 196.0;
+    bend_feed(&run, &phase, note, note, 1, 100, 1, 0);
+    uint16_t base = practice_poll(&run, 34).bend.base_decihz;
+    assert(base >= 1957 && base <= 1963);
+    assert_bend(&run, base, 0, -1);
+
+    const int steps[] = {-40, 100, 200, 260};
+    const int results[] = {-1, -1, 0, 1};
+    double previous = note;
+    for (unsigned int i = 0; i < sizeof(steps) / sizeof(steps[0]); ++i)
+    {
+        double hz = note * exp2(steps[i] / 1200.0);
+        run.command = metronome_publish(run.command, &run.command.settings, 0);
+        for (unsigned int step = 0; step < 4; ++step)
+        {
+            double lo = previous + (hz - previous) * step / 4.0;
+            double hi = previous + (hz - previous) * (step + 1u) / 4.0;
+            bend_feed(&run, &phase, lo, hi, 1, 30, 1, 0);
+            data = practice_poll(&run, 35).bend;
+            assert(data.base_decihz == base);
+            if (i == 2 && step == 2) /* Already following the bend, not just its endpoint. */
+                assert(data.status == METRONOME_BEND_TRACKING && data.cents > 125 && data.cents < 185);
+        }
+        bend_feed(&run, &phase, hz, hz, 1, 45, 1, 0);
+        assert_bend(&run, base, steps[i], results[i]);
+        previous = hz;
+    }
+    assert(metronome_bend_result(184, 200) == -1 && metronome_bend_result(185, 200) == 0);
+    assert(metronome_bend_result(215, 200) == 0 && metronome_bend_result(216, 200) == 1);
+
+    bend_feed(&run, &phase, previous, previous, 0, 1, 0, 0);
+    data = practice_poll(&run, 36).bend;
+    assert(data.status == METRONOME_BEND_INVALID && !data.cents && data.base_decihz == base);
+    bend_feed(&run, &phase, previous, previous, 0, 2, 1, 0);
+    data = practice_poll(&run, 37).bend;
+    assert(data.status == METRONOME_BEND_UNRELIABLE && !data.cents && data.base_decihz == base);
+    bend_feed(&run, &phase, previous, previous, 0, 50, 1, 0);
+    assert_bend(&run, base, 260, 1);
+    bend_feed(&run, &phase, 0, 0, 0, 15, 1, 0);
+    data = practice_poll(&run, 38).bend;
+    assert(data.status == METRONOME_BEND_SILENT && !data.cents && data.base_decihz == base);
+    bend_feed(&run, &phase, -1, -1, 0, 55, 1, 0);
+    data = practice_poll(&run, 39).bend;
+    assert(data.status == METRONOME_BEND_UNRELIABLE && !data.cents && data.base_decihz == base);
+    bend_feed(&run, &phase, note, note, 0, 1, 1, 1);
+    assert(practice_poll(&run, 40).bend.status == METRONOME_BEND_INVALID);
+
+    /* Explicit restart (Recapture) rejects old snapshots, including on the
+     * first ACK, then locks a completely different note without leaving Bends. */
+    run.command = metronome_publish(run.command, &run.command.settings, 1);
+    assert(practice_poll(&run, 41).state == METRONOME_PENDING);
+    bend_feed(&run, &phase, 0, 0, 0, 12, 1, 0);
+    data = practice_poll(&run, 42).bend;
+    assert(!data.base_decihz && !data.cents);
+    bend_feed(&run, &phase, 110, 110, 3, 100, 1, 0);
+    data = practice_poll(&run, 43).bend;
+    assert(data.status == METRONOME_BEND_TRACKING && data.base_decihz == 1100);
+    bend_feed(&run, &phase, 0, 0, 0, METRONOME_LEASE_SAMPLES / 64u, 1, 0);
+    assert(practice_poll(&run, 44).state == METRONOME_EXPIRED && !run.engine.bend.data.base_decihz);
+    run.command = metronome_publish(run.command, &run.command.settings, 0);
+    bend_feed(&run, &phase, 110, 110, 0, 85, 1, 0);
+    assert(practice_poll(&run, 45).state == METRONOME_EXPIRED && !run.engine.bend.lag);
+    run.command = metronome_publish(run.command, &run.command.settings, 1);
+    bend_feed(&run, &phase, 110, 110, 0, 85, 1, 0);
+    assert(practice_poll(&run, 46).bend.base_decihz == 1100);
+    MetronomeSettings stop = run.command.settings;
+    stop.config &= ~METRONOME_ENABLED;
+    run.command = metronome_publish(run.command, &stop, 0);
+    bend_feed(&run, &phase, 110, 110, 0, 1, 1, 0);
+    assert(practice_poll(&run, 47).state == METRONOME_IDLE && !run.engine.bend.data.base_decihz);
+}
+
+static void test_bend_wire(void)
+{
+    PracticeRun run = practice_start(METRONOME_ANALYSIS_BENDS);
+    uint8_t request[METRONOME_REQUEST_BYTES], reply[METRONOME_REPLY_BYTES], restart;
+    uint16_t token;
+    MetronomeSettings decoded;
+    metronome_encode_request(request, &run.command.settings, 1, 50);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(decoded.analysis == METRONOME_ANALYSIS_BENDS && token == 50 && restart);
+    request[16] = 3;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[16] = METRONOME_WIRE_VERSION;
+    request[20] = METRONOME_ANALYSIS_BENDS + 1;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+
+    double phase = 0;
+    bend_feed(&run, &phase, 220, 220, 0, 85, 1, 0);
+    MetronomeTelemetry live = ack(&run.engine, &run.command), readback;
+    live.bend.cents = -71;
+    metronome_encode_reply(reply, 1, &live, 50);
+    assert(metronome_decode_reply(reply, &run.command.settings, 50, &readback));
+    assert(readback.bend.cents == -71 && readback.bend.base_decihz == live.bend.base_decihz);
+    assert(!metronome_decode_reply(reply, &run.command.settings, 51, &readback));
+    const uint8_t malformed[][2] = {{14, 3}, {39, 0}, {39, 6}, {39, METRONOME_BEND_SILENT},
+                                    {40, 16}, {43, 15}, {44, 16}, {47, 15}, {29, 1}};
+    for (unsigned int i = 0; i < sizeof(malformed) / sizeof(malformed[0]); ++i)
+    {
+        metronome_encode_reply(reply, 1, &live, 50);
+        reply[malformed[i][0]] = malformed[i][1];
+        assert(!metronome_decode_reply(reply, &run.command.settings, 50, &readback));
+    }
+    live.bend.base_decihz = 0;
+    assert(!metronome_valid_telemetry(&run.command.settings, &live));
+    live.bend.cents = 0;
+    live.bend.status = METRONOME_BEND_CAPTURING;
+    assert(metronome_valid_telemetry(&run.command.settings, &live));
+    decoded = run.command.settings;
+    decoded.analysis = METRONOME_ANALYSIS_NONE;
+    assert(!metronome_valid_telemetry(&decoded, &live));
+}
+
 int main(void)
 {
     test_config();
@@ -818,6 +999,8 @@ int main(void)
     test_dynamics();
     test_picking();
     test_analysis_wire();
+    test_bends();
+    test_bend_wire();
     puts("metronome, practice analysis and protocol tests passed");
     return 0;
 }

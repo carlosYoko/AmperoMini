@@ -25,6 +25,8 @@ static uint8_t metronomeDotAccent;
 static uint8_t practiceLabRequested;
 static uint8_t metronomePanelRequested;
 static uint8_t metronomeToggleRequested;
+static uint8_t bendRecaptureRequested;
+static uint16_t bendTarget = METRONOME_BEND_DEFAULT_TARGET; /* RAM only. */
 static uint8_t metronomePanelDirty;
 static uint8_t metronomeRunning;
 static uint8_t metronomeLinkError;
@@ -75,6 +77,7 @@ static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}},
+	[PRACTICE_BEND_TRAINER] = {.bpm = 120, .meter = 1, .analysis = METRONOME_ANALYSIS_BENDS},
 	[PRACTICE_DYNAMICS] = {.bpm = 120, .meter = 1, .accent = 1, .analysis = METRONOME_ANALYSIS_DYNAMICS}
 };
 static uint8_t metronomeMode;
@@ -83,7 +86,7 @@ static int PracticeTileAvailable(int tile)
 {
 	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS ||
 		tile == PRACTICE_PICKING_COACH || tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK ||
-		tile == PRACTICE_DYNAMICS;
+		tile == PRACTICE_BEND_TRAINER || tile == PRACTICE_DYNAMICS;
 }
 
 /* A picker choice updates only the draft until Apply (for training fields). */
@@ -160,6 +163,8 @@ static uint8_t metronomePickerValue;
 #define ID_WINDOW_PRACTICE_LAB (GUI_ID_USER + 0x40)
 #define ID_PRACTICE_LAB_BACK (GUI_ID_USER + 0x41)
 #define ID_PRACTICE_TILE_FIRST (GUI_ID_USER + 0x42)
+#define ID_BEND_TARGET (ID_PRACTICE_TILE_FIRST + PRACTICE_TILE_COUNT)
+#define ID_BEND_RECAPTURE (ID_BEND_TARGET + 1)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -324,6 +329,12 @@ typedef struct
 	const char *timingCounts[3]; /* On time, missed, extra. */
 	const char *attackIntensity;
 	const char *attackWaiting[2]; /* No signal, waiting for attack. */
+	const char *bendPrompt[2]; /* Capture, then bend. */
+	const char *bendStatus[METRONOME_BEND_TRACKING];
+	const char *bendResult[3];
+	const char *bendBase;
+	const char *bendTarget;
+	const char *bendRecapture;
 } MetronomeStrings;
 
 static const MetronomeStrings *MetronomeText(void)
@@ -350,7 +361,10 @@ static const MetronomeStrings *MetronomeText(void)
 		"No practice time limit.",
 		"Latest attack", {[METRONOME_ATTACK_NONE] = "No attack yet", [METRONOME_ATTACK_EARLY] = "Early",
 			[METRONOME_ATTACK_ON_TIME] = "On time", [METRONOME_ATTACK_LATE] = "Late", [METRONOME_ATTACK_EXTRA] = "Extra"},
-		{"On time", "Missed", "Extra"}, "Attack intensity", {"No signal", "Waiting for attack"}
+		{"On time", "Missed", "Extra"}, "Attack intensity", {"No signal", "Waiting for attack"},
+		{"Play and hold one note without bending", "Bend that note toward the target"},
+		{"", "Input unavailable", "No signal", "Pitch not reliable", "Checking stability..."},
+		{"Below target", "In tune with target", "Above target"}, "Base", "Target", "Recapture base"
 	};
 	static const MetronomeStrings spanish = {
 		"Lab de práctica", "Laboratorio de práctica", "< ATRAS",
@@ -374,7 +388,10 @@ static const MetronomeStrings *MetronomeText(void)
 		"Sin límite de tiempo de práctica.",
 		"Último ataque", {[METRONOME_ATTACK_NONE] = "Sin ataques", [METRONOME_ATTACK_EARLY] = "Adelantado",
 			[METRONOME_ATTACK_ON_TIME] = "A tiempo", [METRONOME_ATTACK_LATE] = "Tarde", [METRONOME_ATTACK_EXTRA] = "Extra"},
-		{"A tiempo", "Omitidos", "Extra"}, "Intensidad de ataques", {"Sin señal", "Esperando ataque"}
+		{"A tiempo", "Omitidos", "Extra"}, "Intensidad de ataques", {"Sin señal", "Esperando ataque"},
+		{"Toca y mantén una sola nota sin estirar", "Estira esa nota hasta el objetivo"},
+		{"", "Entrada no disponible", "Sin señal", "Afinación no fiable", "Comprobando estabilidad..."},
+		{"Falta", "Dentro de la tolerancia", "Se pasó"}, "Base", "Objetivo", "Recapturar base"
 	};
 	uint16_t language;
 	Getlanguagetype(&language);
@@ -412,6 +429,16 @@ static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 407, 347, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 752, 52, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 590, 10, 186, 48, 0, 0, 0},
+};
+
+static const GUI_WIDGET_CREATE_INFO bendPanelWidgets[] =
+{
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 177, 12, 446, 46, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BEND_TARGET, 24, 344, 369, 61, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BEND_RECAPTURE, 407, 344, 369, 61, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 752, 52, 0, 0, 0},
 };
 
 static const GUI_WIDGET_CREATE_INFO metronomeTrainingWidgets[] =
@@ -536,7 +563,7 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 		(metronomePicker == METRO_PICK_LEAD ? metronomeDraft.lead_in : MetronomeBaseOption(metronomePicker))) :
 		(id >= ID_METRO_MODE_FIRST && id < ID_METRO_FIELD_FIRST && id - ID_METRO_MODE_FIRST == metronomeDraft.mode);
 	int outline = selected || id == ID_BUTTON_METRONOME_TRAINING || (tile && !unavailable);
-	int disabled = unavailable ||
+	int disabled = unavailable || (id == ID_BEND_RECAPTURE && !metronomeRunning) ||
 		(id >= ID_METRO_FIELD_FIRST && id < ID_METRO_FIELD_FIRST + 3 && !metronomeDraft.mode);
 	int pressed = BUTTON_IsPressed(item->hWin);
 	const MetronomeStrings *strings = MetronomeText();
@@ -634,7 +661,8 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 		{
 			char label[48];
 			BUTTON_GetText(item->hWin, label, sizeof(label));
-			GUI_SetColor(primary ? METRO_INK : outline ? METRO_TEAL : SetUserColor(COLOR_TEXT_LIGHT));
+			GUI_SetColor(primary ? METRO_INK : outline ? METRO_TEAL :
+				(id == ID_BEND_RECAPTURE && disabled ? METRO_MUTED : SetUserColor(COLOR_TEXT_LIGHT)));
 			GUI_SetFont(headingBack ? &GUI_Fontmp100ENCNRegular34 :
 				(choice || primary ? GUI_FONT_24B_1 : GUI_FONT_20B_1));
 			if (choice)
@@ -878,6 +906,10 @@ static void MetronomeAnalysisCallback(WM_MESSAGE *message)
 
 static int MetronomeAnalysisChanged(const MetronomeTelemetry *data, uint8_t linkError)
 {
+	if (metronomeMode == PRACTICE_BEND_TRAINER)
+		return data->bend.status != metronomeLive.bend.status || data->bend.cents != metronomeLive.bend.cents ||
+			data->bend.base_decihz != metronomeLive.bend.base_decihz || data->state != metronomeLive.state ||
+			linkError != metronomeLinkError;
 	const MetronomeAnalysisTelemetry *a = &data->analysis, *b = &metronomeLive.analysis;
 	if (metronomeProfiles[metronomeMode].analysis == METRONOME_ANALYSIS_PICKING)
 		return a->timing != b->timing || a->hits != b->hits || a->missed != b->missed || a->extra != b->extra;
@@ -1006,12 +1038,33 @@ static void LocalizeMetronomePanel(WM_HWIN window)
 	const MetronomeStrings *s = MetronomeText();
 	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_BACK), s->back);
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_TITLE), s->tiles[metronomeMode]);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TRAINING), s->training);
+	if (metronomeMode == PRACTICE_BEND_TRAINER)
+	{
+		BUTTON_SetText(WM_GetDialogItem(window, ID_BEND_RECAPTURE), s->bendRecapture);
+		WM_InvalidateWindow(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE));
+	}
+	else
+		BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TRAINING), s->training);
 	metronomePanelDirty = 1;
 }
 
 static void RefreshMetronomePanel(WM_HWIN window)
 {
+	if (metronomeMode == PRACTICE_BEND_TRAINER)
+	{
+		char label[48];
+		snprintf(label, sizeof(label), "%s: +%u cents", MetronomeText()->bendTarget, (unsigned int)bendTarget);
+		BUTTON_SetText(WM_GetDialogItem(window, ID_BEND_TARGET), label);
+		WM_HWIN capture = WM_GetDialogItem(window, ID_BEND_RECAPTURE);
+		if (metronomeRunning)
+			WM_EnableWindow(capture);
+		else
+			WM_DisableWindow(capture);
+		WM_InvalidateWindow(capture);
+		WM_InvalidateWindow(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE));
+		metronomePanelDirty = 0;
+		return;
+	}
 	char bpm[4];
 
 	if (metronomeLive.state == METRONOME_PENDING)
@@ -1023,6 +1076,93 @@ static void RefreshMetronomePanel(WM_HWIN window)
 	for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
 		WM_InvalidateWindow(WM_GetDialogItem(window, id));
 	metronomePanelDirty = 0;
+}
+
+static void BendMetricsCallback(WM_MESSAGE *message)
+{
+	if (message->MsgId != WM_PAINT)
+	{
+		WM_DefaultProc(message);
+		return;
+	}
+	const MetronomeStrings *s = MetronomeText();
+	const MetronomeBendTelemetry *bend = &metronomeLive.bend;
+	const uint8_t state = metronomeLive.state;
+	const int tracking = bend->status == METRONOME_BEND_TRACKING;
+	const int result = tracking ? metronome_bend_result(bend->cents, bendTarget) : 0;
+	const char *status = metronomeLinkError ? s->linkError : state != METRONOME_PRACTICE ? s->status[state] :
+		tracking ? s->bendResult[result + 1] : s->bendStatus[bend->status];
+	char delta[24] = "--", base[48];
+	if (tracking)
+		snprintf(delta, sizeof(delta), "%+d cents", (int)bend->cents);
+	if (bend->base_decihz)
+		snprintf(base, sizeof(base), "%s: %u.%u Hz", s->bendBase,
+			(unsigned int)bend->base_decihz / 10u, (unsigned int)bend->base_decihz % 10u);
+	else
+		snprintf(base, sizeof(base), "%s: --", s->bendBase);
+
+	GUI_RECT promptRect = {8, 12, 743, 52}, deltaRect = {8, 57, 743, 126};
+	GUI_RECT statusRect = {8, 130, 743, 173}, baseRect = {8, 183, 743, 228};
+	GUI_SetBkColor(SetUserColor(COLOR_BK));
+	GUI_Clear();
+	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+	GUI_FillRoundedRect(0, 0, 751, 245, 14);
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawRoundedRect(0, 0, 751, 245, 14);
+	GUI_SetTextMode(GUI_TM_TRANS);
+	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+	GUI_SetFont(GUI_FONT_24B_1);
+	GUI_DispStringInRect(s->bendPrompt[bend->base_decihz != 0], &promptRect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetFont(&GUI_Fontmp100ENCNRegular60);
+	GUI_DispStringInRect(delta, &deltaRect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetFont(GUI_FONT_24B_1);
+	GUI_SetColor(tracking && result == 0 ? METRO_TEAL : METRO_AMBER);
+	GUI_DispStringInRect(status, &statusRect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetFont(GUI_FONT_20B_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(base, &baseRect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+}
+
+static void BendPanelCallback(WM_MESSAGE *message)
+{
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+	{
+		const int buttons[] = {ID_BUTTON_METRONOME_BACK, ID_BEND_TARGET, ID_BEND_RECAPTURE, ID_BUTTON_METRONOME_TOGGLE};
+		for (unsigned int i = 0; i < GUI_COUNTOF(buttons); ++i)
+			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, buttons[i]), DrawMetronomeButton);
+		WM_HWIN title = WM_GetDialogItem(message->hWin, ID_TEXT_METRONOME_TITLE);
+		TEXT_SetFont(title, &GUI_Fontmp100ENCNRegular34);
+		TEXT_SetTextColor(title, SetUserColor(COLOR_TEXT_LIGHT));
+		TEXT_SetTextAlign(title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		hWinMetronomeAnalysis = WM_CreateWindowAsChild(24, 84, 752, 246, message->hWin,
+			WM_CF_SHOW | WM_CF_DISABLED, BendMetricsCallback, 0);
+		LocalizeMetronomePanel(message->hWin);
+		RefreshMetronomePanel(message->hWin);
+		break;
+	}
+	case WM_PAINT:
+		DrawMetronomeFrame();
+		break;
+	case WM_NOTIFY_PARENT:
+		if (message->Data.v == WM_NOTIFICATION_RELEASED)
+			switch (WM_GetId(message->hWinSrc))
+			{
+			case ID_BUTTON_METRONOME_BACK: metronomePanelRequested = 0; break;
+			case ID_BUTTON_METRONOME_TOGGLE: metronomeToggleRequested = 1; break;
+			case ID_BEND_RECAPTURE: bendRecaptureRequested = metronomeRunning; break;
+			case ID_BEND_TARGET:
+				bendTarget = bendTarget == 300u ? 100u : bendTarget + 100u;
+				metronomePanelDirty = 1;
+				WM_InvalidateWindow(hWinMetronomeAnalysis);
+				break;
+			}
+		break;
+	default:
+		WM_DefaultProc(message);
+		break;
+	}
 }
 
 static void AdjustMetronomeBpm(int step)
@@ -1514,19 +1654,20 @@ static void ServiceMetronomePanel(void)
 	uint8_t toggle = metronomeToggleRequested;
 	uint8_t wasRunning = metronomeRunning;
 	uint8_t changed = !metronome_same_settings(&settings, &metronomeSent);
-	metronomeToggleRequested = 0;
+	uint8_t recapture = bendRecaptureRequested && metronomeRunning;
+	metronomeToggleRequested = bendRecaptureRequested = 0;
 
 	if (toggle && metronomeRunning)
 	{
 		linkError = !SendMetronomeStop();
 		live = metronome_no_telemetry(0);
 	}
-	else if (toggle || (metronomeRunning && (changed || now - metronomeLastSend >=
+	else if (toggle || recapture || (metronomeRunning && (changed || now - metronomeLastSend >=
 		(metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS))))
 	{
 		/* Count from request start. Poll even under the editor/selector. */
 		metronomeLastSend = now;
-		if (ADSP_SetMetronome(&settings, toggle, &live))
+		if (ADSP_SetMetronome(&settings, toggle || recapture, &live))
 		{
 			metronomeSent = settings;
 			metronomePollMissed = 0;
@@ -1535,10 +1676,12 @@ static void ServiceMetronomePanel(void)
 			if (live.state == METRONOME_EXPIRED)
 				linkError = !SendMetronomeStop();
 		}
-		else if (settings.analysis && !toggle && !changed && !metronomePollMissed)
+		else if (settings.analysis && !toggle && !recapture && !changed && !metronomePollMissed)
 		{
-			/* An unchanged renewal is safe to retry. Keep the last coherent
-			 * snapshot; the DSP will report scores/history accumulated since it. */
+			/* Attack history can survive a missed poll. A live pitch cannot
+			 * be shown as current after a failed exchange. */
+			if (settings.analysis == METRONOME_ANALYSIS_BENDS)
+				live = metronome_no_telemetry(settings.config);
 			metronomePollMissed = 1;
 			metronomeLastSend = GetSysTime();
 		}
@@ -1563,7 +1706,7 @@ static void ServiceMetronomePanel(void)
 static void CloseMetronomePanel(void)
 {
 	metronomePanelRequested = 0;
-	metronomeToggleRequested = 0;
+	metronomeToggleRequested = bendRecaptureRequested = 0;
 	metronomeTrainingRequested = 0;
 	metronomePickerRequested = METRO_PICK_NONE;
 	if (metronomeRunning)
@@ -1616,8 +1759,12 @@ static void ServicePracticeLab(void)
 	}
 	else if (!hWinMetronomePanel)
 	{
-		hWinMetronomePanel = GUI_CreateDialogBox(metronomePanelWidgets, GUI_COUNTOF(metronomePanelWidgets),
-			MetronomePanelCallback, hWinPracticeLab, 0, 0);
+		if (metronomeMode == PRACTICE_BEND_TRAINER)
+			hWinMetronomePanel = GUI_CreateDialogBox(bendPanelWidgets, GUI_COUNTOF(bendPanelWidgets),
+				BendPanelCallback, hWinPracticeLab, 0, 0);
+		else
+			hWinMetronomePanel = GUI_CreateDialogBox(metronomePanelWidgets, GUI_COUNTOF(metronomePanelWidgets),
+				MetronomePanelCallback, hWinPracticeLab, 0, 0);
 		if (!hWinMetronomePanel)
 			metronomePanelRequested = 0;
 	}

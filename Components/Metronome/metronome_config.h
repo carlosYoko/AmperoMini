@@ -123,7 +123,8 @@ enum
 {
     METRONOME_ANALYSIS_NONE,
     METRONOME_ANALYSIS_PICKING,
-    METRONOME_ANALYSIS_DYNAMICS
+    METRONOME_ANALYSIS_DYNAMICS,
+    METRONOME_ANALYSIS_BENDS
 };
 
 typedef struct
@@ -193,6 +194,34 @@ typedef struct
     uint8_t levels[METRONOME_ATTACK_HISTORY]; /* Oldest first, zero if unused. */
 } MetronomeAnalysisTelemetry;
 
+enum
+{
+    METRONOME_BEND_OFF,
+    METRONOME_BEND_INVALID,
+    METRONOME_BEND_SILENT,
+    METRONOME_BEND_UNRELIABLE,
+    METRONOME_BEND_CAPTURING,
+    METRONOME_BEND_TRACKING
+};
+
+#define METRONOME_BEND_MIN_HZ 70u
+#define METRONOME_BEND_MAX_HZ 1200u
+#define METRONOME_BEND_CENTS_MAX 5000
+#define METRONOME_BEND_TOLERANCE 15
+#define METRONOME_BEND_DEFAULT_TARGET 200u
+
+typedef struct
+{
+    uint16_t base_decihz; /* Zero until captured. Remains frozen during the attempt. */
+    int16_t cents;       /* Present only in TRACKING; otherwise zero. */
+    uint8_t status;
+} MetronomeBendTelemetry;
+
+static inline int metronome_bend_result(int cents, int target)
+{
+    return cents < target - METRONOME_BEND_TOLERANCE ? -1 : cents > target + METRONOME_BEND_TOLERANCE;
+}
+
 typedef struct
 {
     uint16_t remaining_seconds;
@@ -202,6 +231,7 @@ typedef struct
     uint8_t lead_in_bar; /* One-based, nonzero only during lead-in. */
     uint8_t cycle_step;  /* One-based pulse (bursts) or bar (silent click); 0 if not applicable. */
     MetronomeAnalysisTelemetry analysis;
+    MetronomeBendTelemetry bend;
 } MetronomeTelemetry;
 
 static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
@@ -248,7 +278,7 @@ static inline uint8_t metronome_valid_pattern(const MetronomeSettings *settings)
 static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
 {
     return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
-           metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_DYNAMICS &&
+           metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_BENDS &&
            (!settings->analysis || (settings->pattern.mode == METRONOME_PATTERN_CONTINUOUS &&
                                     !metronome_has_training(&settings->training))) &&
            restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
@@ -276,11 +306,28 @@ static inline uint8_t metronome_valid_analysis(uint8_t mode, const MetronomeAnal
     return 1;
 }
 
+static inline uint8_t metronome_valid_bend(uint8_t active, const MetronomeBendTelemetry *bend)
+{
+    if (!active)
+        return !bend->status && !bend->base_decihz && !bend->cents;
+    if (!bend->status || bend->status > METRONOME_BEND_TRACKING ||
+        (bend->base_decihz && (bend->base_decihz < 10u * METRONOME_BEND_MIN_HZ ||
+                               bend->base_decihz > 10u * METRONOME_BEND_MAX_HZ)))
+        return 0;
+    if (bend->status == METRONOME_BEND_TRACKING)
+        return bend->base_decihz && bend->cents >= -METRONOME_BEND_CENTS_MAX &&
+               bend->cents <= METRONOME_BEND_CENTS_MAX;
+    return !bend->cents && (bend->status != METRONOME_BEND_CAPTURING || !bend->base_decihz);
+}
+
 static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *settings, const MetronomeTelemetry *data)
 {
     const MetronomeTraining *training = &settings->training;
-    if (!metronome_valid_analysis((settings->config & METRONOME_ENABLED) && data->state == METRONOME_PRACTICE ?
-                                 settings->analysis : METRONOME_ANALYSIS_NONE, &data->analysis))
+    const uint8_t mode = (settings->config & METRONOME_ENABLED) && data->state == METRONOME_PRACTICE ?
+                         settings->analysis : METRONOME_ANALYSIS_NONE;
+    if (!metronome_valid_analysis(mode == METRONOME_ANALYSIS_BENDS ? METRONOME_ANALYSIS_NONE : mode,
+                                  &data->analysis) ||
+        !metronome_valid_bend(mode == METRONOME_ANALYSIS_BENDS, &data->bend))
         return 0;
     if (!(settings->config & METRONOME_ENABLED) || data->state == METRONOME_PENDING)
     {
@@ -320,9 +367,10 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 3u
+#define METRONOME_WIRE_VERSION 4u
 #define METRONOME_REQUEST_BYTES 21u
-#define METRONOME_REPLY_BYTES 39u
+#define METRONOME_REPLY_BYTES 48u
+#define METRONOME_BEND_WIRE_BIAS 8192 /* Signed cents, offset binary; zero cents = 8192. */
 
 static inline void metronome_write_nibbles(volatile uint8_t *wire, unsigned int count, uint16_t value)
 {
@@ -406,6 +454,9 @@ static inline void metronome_encode_reply(volatile uint8_t *wire, uint8_t ack,
     wire[30] = data->analysis.count;
     for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
         wire[31 + i] = data->analysis.levels[i];
+    wire[39] = data->bend.status;
+    metronome_write_nibbles(wire + 40, 4, data->bend.base_decihz);
+    metronome_write_nibbles(wire + 44, 4, (uint16_t)(METRONOME_BEND_WIRE_BIAS + data->bend.cents));
 }
 
 static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const MetronomeSettings *settings,
@@ -430,6 +481,14 @@ static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const
     data->analysis.count = wire[30];
     for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
         data->analysis.levels[i] = wire[31 + i];
+    uint16_t cents;
+    data->bend.status = wire[39];
+    if (!metronome_read_nibbles(wire + 40, 4, &data->bend.base_decihz) ||
+        !metronome_read_nibbles(wire + 44, 4, &cents) ||
+        cents < METRONOME_BEND_WIRE_BIAS - METRONOME_BEND_CENTS_MAX ||
+        cents > METRONOME_BEND_WIRE_BIAS + METRONOME_BEND_CENTS_MAX)
+        return 0;
+    data->bend.cents = (int16_t)((int)cents - METRONOME_BEND_WIRE_BIAS);
     return metronome_valid_telemetry(settings, data);
 }
 

@@ -2,8 +2,9 @@
 #define METRONOME_ENGINE_H
 
 #include "practice_attack.h"
+#include "practice_bend.h"
 
-#define METRONOME_SAMPLE_RATE 44100u
+#define METRONOME_SAMPLE_RATE PRACTICE_BEND_RATE
 #define METRONOME_MINUTE_SAMPLES (60u * METRONOME_SAMPLE_RATE)
 #define METRONOME_LEASE_SAMPLES ((METRONOME_SAMPLE_RATE * METRONOME_LEASE_MS) / 1000u)
 #define METRONOME_TICK_SAMPLES 512u
@@ -50,6 +51,7 @@ typedef struct
     uint8_t measures_to_step;
     uint8_t terminal;
     PracticeAnalysis analysis;
+    PracticeBend bend;
 } MetronomeEngine;
 
 #define METRONOME_OSC_STEP(hz) (((hz) * 65536u + METRONOME_SAMPLE_RATE / 2u) / METRONOME_SAMPLE_RATE)
@@ -95,9 +97,14 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
         return;
     if (command->start != engine->command.start)
         engine->terminal = 0;
-    if (engine->command.settings.analysis &&
-        (!engine->lease_samples || command->revision != engine->command.revision))
-        engine->analysis = (PracticeAnalysis){0};
+    if (!engine->lease_samples || command->revision != engine->command.revision)
+    {
+        const uint8_t previous = engine->command.settings.analysis;
+        if (previous == METRONOME_ANALYSIS_BENDS || command->settings.analysis == METRONOME_ANALYSIS_BENDS)
+            practice_bend_reset(&engine->bend);
+        if (previous == METRONOME_ANALYSIS_PICKING || previous == METRONOME_ANALYSIS_DYNAMICS)
+            engine->analysis = (PracticeAnalysis){0};
+    }
 
     if (!(config & METRONOME_ENABLED) || engine->terminal)
     {
@@ -110,7 +117,8 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             metronome_set_bpm(engine, config, metronome_bpm(config));
             engine->pulses_per_bar = metronome_pulses_per_bar(config);
             engine->phase = METRONOME_MINUTE_SAMPLES; /* Immediate downbeat on start or edit. */
-            if (command->settings.analysis)
+            if (command->settings.analysis == METRONOME_ANALYSIS_PICKING ||
+                command->settings.analysis == METRONOME_ANALYSIS_DYNAMICS)
                 practice_prime(&engine->analysis, PRACTICE_START_CELLS);
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
@@ -194,7 +202,8 @@ static inline int32_t metronome_next_sample(MetronomeEngine *engine)
             ++engine->cycle_step;
         }
         engine->bell = engine->position == 0 && (engine->command.settings.config & METRONOME_ACCENT);
-        engine->remaining = metronome_pattern_audible(pattern, engine->cycle_step) ? METRONOME_TICK_SAMPLES : 0;
+        engine->remaining = engine->command.settings.analysis != METRONOME_ANALYSIS_BENDS &&
+                            metronome_pattern_audible(pattern, engine->cycle_step) ? METRONOME_TICK_SAMPLES : 0;
         engine->oscillator = 0;
         engine->bell_partial = 0;
         if (++engine->next_pulse == engine->pulses_per_bar)
@@ -265,8 +274,11 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     engine->lease_samples -= frames;
     const uint8_t training = metronome_has_training(&engine->command.settings.training);
     const uint8_t mode = engine->command.settings.analysis;
+    const uint8_t attacks = mode == METRONOME_ANALYSIS_PICKING || mode == METRONOME_ANALYSIS_DYNAMICS;
     PracticeAnalysis *analysis = &engine->analysis;
-    if (mode && !codec_input)
+    if (mode == METRONOME_ANALYSIS_BENDS)
+        practice_bend_block(&engine->bend, muted ? NULL : codec_input, frames);
+    if (attacks && !codec_input)
     {
         /* No measurement from this block. Discard a partial peak and prime
          * the detector on resume so a sustained note isn't a new onset. */
@@ -286,7 +298,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
 
     while (frames--)
     {
-        if (mode)
+        if (attacks)
         {
             uint8_t onset = 0, level = 0;
             const uint8_t valid = codec_input && !analysis->recovery;
@@ -332,7 +344,9 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             }
         }
     }
-    if (mode)
+    if (mode == METRONOME_ANALYSIS_BENDS && !engine->lease_samples)
+        practice_bend_reset(&engine->bend);
+    if (attacks)
     {
         if (!engine->lease_samples)
             engine->analysis = (PracticeAnalysis){0};
@@ -368,7 +382,9 @@ static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine
             snapshot.data.position = engine->position;
             snapshot.data.cycle_step = engine->cycle_step;
             snapshot.data.bpm = engine->bpm;
-            if (engine->command.settings.analysis)
+            if (engine->command.settings.analysis == METRONOME_ANALYSIS_BENDS)
+                snapshot.data.bend = engine->bend.data;
+            else if (engine->command.settings.analysis)
                 snapshot.data.analysis = engine->analysis.data;
             snapshot.data.remaining_seconds = (engine->practice_left + METRONOME_SAMPLE_RATE - 1u) /
                                               METRONOME_SAMPLE_RATE;
