@@ -13,16 +13,22 @@
 #error Metronome sample rate must match the codec rate
 #endif
 
-/* One naturally aligned word written by the SPI handler and read by the audio ISR. */
+/* Naturally aligned words: SPI publishes the command, only the audio ISR
+ * publishes the position. Read each in one load, with its matching stamp.
+ */
 static volatile uint32_t metronome_publication;
+static volatile uint32_t metronome_pulse_status = METRONOME_POSITION_INVALID;
 static MetronomeEngine metronome_engine;
 
-uint8_t metronome_set_config(uint16_t config)
+uint8_t metronome_set_config(uint16_t config, uint8_t restart, uint8_t *position)
 {
-    if (!metronome_valid_config(config))
+    if (!metronome_valid_config(config) || restart > 1 || (restart && !(config & METRONOME_ENABLED)))
         return 0;
 
-    metronome_publication = ((metronome_publication + 0x10000u) & 0xffff0000u) | config;
+    uint32_t previous = metronome_publication;
+    uint32_t requested = metronome_publish(previous, config, restart);
+    metronome_publication = requested;
+    *position = metronome_ack_position(metronome_pulse_status, previous, requested);
     return 1;
 }
 
@@ -516,6 +522,7 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     {             
         I2S_DMA_send_buff1[i] = audio_send_buff1[i];
     }
+    metronome_pulse_status = metronome_status(&metronome_engine);
 
     memcpy_words((void *)I2S_DMA_send_buff3, (void *)audio_send_buff3, AUDIO_FRAME_LEN);
 

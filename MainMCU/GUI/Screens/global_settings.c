@@ -14,6 +14,11 @@ static GUI_RECT para_rect;
 static WM_HWIN CreateGlobalWorkWindow(void);
 static WM_HWIN hWinGlobalWork;
 static WM_HWIN hWinMetronomePanel;
+static WM_HWIN hWinMetronomeDots;
+static uint8_t metronomePosition = METRONOME_POSITION_INVALID;
+static uint8_t metronomeDotBeats;
+static uint8_t metronomeDotSubdivisions;
+static uint8_t metronomeDotAccent;
 static uint8_t metronomePanelRequested;
 static uint8_t metronomeToggleRequested;
 static uint8_t metronomePanelDirty;
@@ -56,13 +61,12 @@ static uint8_t metronomeSound = 0;
 #define ID_BUTTON_METRONOME_BACK (GUI_ID_USER + 0x1B)
 #define ID_TEXT_METRONOME_TITLE (GUI_ID_USER + 0x1C)
 #define ID_TEXT_METRONOME_BPM (GUI_ID_USER + 0x1D)
-#define ID_TEXT_METRONOME_STATUS (GUI_ID_USER + 0x1E)
-#define ID_BUTTON_METRONOME_MINUS10 (GUI_ID_USER + 0x1F)
+#define ID_BUTTON_METRONOME_MINUS5 (GUI_ID_USER + 0x1F)
 #define ID_BUTTON_METRONOME_MINUS1 (GUI_ID_USER + 0x20)
 #define ID_BUTTON_METRONOME_PLUS1 (GUI_ID_USER + 0x21)
-#define ID_BUTTON_METRONOME_PLUS10 (GUI_ID_USER + 0x22)
-#define ID_BUTTON_METRONOME_SUBDIVISION (GUI_ID_USER + 0x23)
-#define ID_BUTTON_METRONOME_METER (GUI_ID_USER + 0x24)
+#define ID_BUTTON_METRONOME_PLUS5 (GUI_ID_USER + 0x22)
+#define ID_BUTTON_METRONOME_METER (GUI_ID_USER + 0x23)
+#define ID_BUTTON_METRONOME_SUBDIVISION (GUI_ID_USER + 0x24)
 #define ID_BUTTON_METRONOME_SOUND (GUI_ID_USER + 0x25)
 #define ID_BUTTON_METRONOME_ACCENT (GUI_ID_USER + 0x26)
 #define ID_BUTTON_METRONOME_TOGGLE (GUI_ID_USER + 0x27)
@@ -124,7 +128,7 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 {
 	{WINDOW_CreateIndirect, "Window", ID_WINDOW_0, 0, 0, 800, 480, 0, 0x0, 0},
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_0, 20, 0, 146, 80, 0, 0x0, 0},
-	{BUTTON_CreateIndirect, "Metronome", ID_BUTTON_METRONOME, 590, 0, 190, 80, 0, 0x0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME, 590, 0, 190, 80, 0, 0x0, 0},
 
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_1, 60, 92, 180, 124, 0, 0x0, 0},
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_2, 310, 92, 180, 124, 0, 0x0, 0},
@@ -148,40 +152,285 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 	{TEXT_CreateIndirect, " ", ID_TEXT_8, 130, 420, 570, 55, 0, 0x0, 0},
 };
 
+/* The panel follows the device background/text colors. Signal colors have
+ * fixed meanings and contrasting foregrounds across the device themes (BGR).
+ */
+#define METRO_MUTED       0x00c7bdb2u
+#define METRO_INK         0x00232710u
+#define METRO_TEAL        0x00cbe561u
+#define METRO_TEAL_DARK   0x00333818u
+#define METRO_AMBER       0x005fb8f1u
+#define METRO_AMBER_DARK  0x001c3649u
+#define METRO_IDLE_DOT    0x00332b20u
+#define METRO_DOT_FRAME   0x006e6353u
+
+#define METRO_DOTS_X 24
+#define METRO_DOTS_Y 158
+#define METRO_DOTS_W 752
+#define METRO_DOTS_H 109
+
+static const GUI_RECT metronomeStatusRect = {604, 21, 775, 50};
+
+typedef struct
+{
+	const char *title;
+	const char *status[3]; /* Stopped, running, link error. */
+	const char *labels[4]; /* Meter, subdivision, sound, accent. */
+	const char *notes[METRONOME_SUBDIVISION_COUNT];
+	const char *sounds[METRONOME_SOUND_COUNT];
+	const char *accent[2];
+	const char *transport[2];
+	const char *position;
+	const char *noPosition;
+} MetronomeStrings;
+
+static const MetronomeStrings *MetronomeText(void)
+{
+	static const MetronomeStrings english = {
+		"Metronome", {"Stopped", "Running", "DSP link error"},
+		{"METER", "SUBDIVISION", "SOUND", "FIRST BEAT ACCENT"},
+		{"Quarter", "Eighth", "Triplet", "Sixteenth"}, {"Click", "Wood", "Beep"},
+		{"Off", "On · Bell"}, {"Start", "Stop"},
+		"Beat %u of %u · subdivision %u of %u", "No active beat"
+	};
+	static const MetronomeStrings spanish = {
+		"Metrónomo", {"Detenido", "En marcha", "Error de enlace DSP"},
+		{"COMPÁS", "SUBDIVISIÓN", "SONIDO", "ACENTO DEL PRIMER PULSO"},
+		{"Negras", "Corcheas", "Tresillos", "Semicorcheas"}, {"Clic", "Madera", "Pitido"},
+		{"No", "Sí · Campana"}, {"Iniciar", "Detener"},
+		"Pulso %u de %u · subdivisión %u de %u", "Sin pulso activo"
+	};
+	uint16_t language;
+	Getlanguagetype(&language);
+	return language == 3u ? &spanish : &english; /* Same index as StrArr; English fallback. */
+}
+
 static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 {
-	{WINDOW_CreateIndirect, "Metronome", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 0, 146, 80, 0, 0, 0},
-	{TEXT_CreateIndirect, "Metronome", ID_TEXT_METRONOME_TITLE, 270, 25, 260, 45, 0, 0, 0},
-	{BUTTON_CreateIndirect, "-10", ID_BUTTON_METRONOME_MINUS10, 40, 94, 120, 68, 0, 0, 0},
-	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 175, 94, 120, 68, 0, 0, 0},
-	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 300, 104, 200, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 505, 94, 120, 68, 0, 0, 0},
-	{BUTTON_CreateIndirect, "+10", ID_BUTTON_METRONOME_PLUS10, 640, 94, 120, 68, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SUBDIVISION, 40, 181, 345, 72, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_METER, 415, 181, 345, 72, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 40, 269, 345, 72, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 415, 269, 345, 72, 0, 0, 0},
-	{BUTTON_CreateIndirect, "Start", ID_BUTTON_METRONOME_TOGGLE, 285, 357, 230, 72, 0, 0, 0},
-	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_STATUS, 40, 436, 720, 38, 0, 0, 0},
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 260, 12, 280, 46, 0, 0, 0},
+	{BUTTON_CreateIndirect, "-5", ID_BUTTON_METRONOME_MINUS5, 24, 83, 97, 60, 0, 0, 0},
+	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 131, 83, 97, 60, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 272, 82, 155, 62, 0, 0, 0},
+	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 572, 83, 97, 60, 0, 0, 0},
+	{BUTTON_CreateIndirect, "+5", ID_BUTTON_METRONOME_PLUS5, 679, 83, 97, 60, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_METER, 24, 279, 369, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SUBDIVISION, 407, 279, 369, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 24, 347, 369, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 407, 347, 369, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 752, 52, 0, 0, 0},
 };
+
+static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
+{
+	int id = WM_GetId(item->hWin);
+	int back = id == ID_BUTTON_METRONOME_BACK;
+	int transport = id == ID_BUTTON_METRONOME_TOGGLE;
+	int pressed = BUTTON_IsPressed(item->hWin);
+	int x0 = item->x0, y0 = item->y0, x1 = item->x1, y1 = item->y1;
+	int middle = (y0 + y1) / 2;
+
+	if (item->Cmd == WIDGET_ITEM_DRAW_BACKGROUND)
+	{
+		GUI_SetColor(SetUserColor(COLOR_BK));
+		GUI_FillRect(x0, y0, x1, y1);
+		if (!back || pressed)
+		{
+			/* Darken the pressed theme color so light text remains legible. */
+			GUI_SetColor(transport ? (pressed ? 0x00a9c747u : METRO_TEAL) :
+				(pressed ? (SetUserColor(COLOR_BTN1_PRESSED) & 0x00fefefeu) >> 1 :
+					SetUserColor(COLOR_BTN2_UNPRESSED)));
+			GUI_FillRoundedRect(x0, y0, x1, y1, 10);
+			if (!transport)
+			{
+				uint8_t pen = GUI_SetPenSize(1);
+				GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+				GUI_DrawRoundedRect(x0, y0, x1, y1, 10);
+				GUI_SetPenSize(pen);
+			}
+		}
+		return 0;
+	}
+	if (item->Cmd != WIDGET_ITEM_DRAW_TEXT)
+		return BUTTON_DrawSkinFlex(item);
+
+	GUI_SetTextMode(GUI_TM_TRANS);
+	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+	if (id >= ID_BUTTON_METRONOME_METER && id <= ID_BUTTON_METRONOME_ACCENT)
+	{
+		static const char *const meters[] = {"3/4", "4/4", "6/4"};
+		const MetronomeStrings *strings = MetronomeText();
+		const char *values[] = {meters[metronomeMeter], strings->notes[metronomeSubdivision],
+			strings->sounds[metronomeSound], strings->accent[metronomeAccent]};
+		int option = id - ID_BUTTON_METRONOME_METER;
+
+		GUI_SetFont(GUI_FONT_16_1);
+		GUI_SetColor(METRO_MUTED);
+		GUI_DispStringAt(strings->labels[option], x0 + 17, y0 + 8);
+		uint8_t pen = GUI_SetPenSize(2);
+		GUI_DrawLine(x1 - 29, middle - 6, x1 - 22, middle);
+		GUI_DrawLine(x1 - 22, middle, x1 - 29, middle + 6);
+		GUI_SetPenSize(pen);
+		GUI_SetFont(GUI_FONT_24B_1);
+		GUI_SetColor(id == ID_BUTTON_METRONOME_ACCENT && metronomeAccent ?
+			METRO_AMBER : SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_DispStringAt(values[option], x0 + 17, y0 + 27);
+	}
+	else
+	{
+		GUI_RECT rect = {x0, y0, x1, y1};
+		if (transport)
+		{
+			const char *label = MetronomeText()->transport[metronomeRunning];
+			GUI_SetFont(GUI_FONT_24B_1);
+			rect.x0 = (x0 + x1 - GUI_GetStringDistX(label) - 25) / 2;
+			GUI_SetColor(METRO_INK);
+			if (metronomeRunning)
+				GUI_FillRoundedRect(rect.x0, middle - 7, rect.x0 + 14, middle + 7, 2);
+			else
+			{
+				const GUI_POINT play[] = {{0, -8}, {0, 8}, {14, 0}};
+				GUI_FillPolygon(play, GUI_COUNTOF(play), rect.x0, middle);
+			}
+			rect.x0 += 25;
+			GUI_DispStringInRect(label, &rect, GUI_TA_LEFT | GUI_TA_VCENTER);
+		}
+		else
+		{
+			char label[32];
+			BUTTON_GetText(item->hWin, label, sizeof(label));
+			GUI_SetFont(back ? &GUI_Fontmp100ENCNRegular34 : &GUI_Fontmp100ENCNRegular30);
+			GUI_DispStringInRect(label, &rect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		}
+	}
+	return 0;
+}
+
+static void MetronomeDotsCallback(WM_MESSAGE *message)
+{
+	if (message->MsgId != WM_PAINT)
+	{
+		WM_DefaultProc(message);
+		return;
+	}
+
+	const int center = METRO_DOTS_W / 2;
+	const int valid = metronomePosition != METRONOME_POSITION_INVALID;
+	const int beat = valid ? metronomePosition / metronomeDotSubdivisions : -1;
+	const int sub = valid ? metronomePosition % metronomeDotSubdivisions : -1;
+	GUI_RECT caption = {0, 80, METRO_DOTS_W - 1, METRO_DOTS_H - 3};
+	char position[64];
+	uint8_t pen = GUI_SetPenSize(1);
+
+	GUI_SetBkColor(SetUserColor(COLOR_BK));
+	GUI_Clear();
+	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+	GUI_FillRoundedRect(0, 0, METRO_DOTS_W - 1, METRO_DOTS_H - 1, 14);
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawRoundedRect(0, 0, METRO_DOTS_W - 1, METRO_DOTS_H - 1, 14);
+	GUI_SetTextMode(GUI_TM_TRANS);
+	GUI_SetFont(GUI_FONT_16B_ASCII);
+	for (int i = 0; i < metronomeDotBeats; ++i)
+	{
+		int x = center + (2 * i + 1 - metronomeDotBeats) * 34;
+		int accent = i == 0 && metronomeDotAccent;
+		GUI_COLOR hue = accent ? METRO_AMBER : METRO_TEAL;
+		GUI_RECT number = {x - 14, 14, x + 14, 42};
+		char label[] = {(char)('1' + i), 0};
+
+		GUI_SetColor(beat == i ? hue : (accent ? METRO_AMBER_DARK : METRO_IDLE_DOT));
+		GUI_FillCircle(x, 28, 14);
+		GUI_SetColor(accent || beat == i ? hue : METRO_DOT_FRAME);
+		GUI_DrawCircle(x, 28, 14);
+		if (beat == i)
+			GUI_DrawCircle(x, 28, 20);
+		GUI_SetColor(beat == i ? METRO_INK : (accent ? METRO_AMBER : METRO_MUTED));
+		GUI_DispStringInRect(label, &number, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	}
+
+	for (int i = 0; i < metronomeDotSubdivisions; ++i)
+	{
+		int x = center + (2 * i + 1 - metronomeDotSubdivisions) * 10;
+		GUI_SetColor(sub == i ? (metronomePosition == 0 && metronomeDotAccent ? METRO_AMBER : METRO_TEAL) : METRO_MUTED);
+		if (sub == i)
+			GUI_FillCircle(x, 67, 5);
+		else
+			GUI_DrawCircle(x, 67, 4);
+	}
+
+	const MetronomeStrings *strings = MetronomeText();
+	if (valid)
+		snprintf(position, sizeof(position), strings->position, (unsigned int)(beat + 1),
+			(unsigned int)metronomeDotBeats, (unsigned int)(sub + 1),
+			(unsigned int)metronomeDotSubdivisions);
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(valid ? position : strings->noPosition, &caption, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetPenSize(pen);
+}
+
+static void UpdateMetronomeDots(uint8_t position)
+{
+	uint8_t beats = metronome_beats(metronomeMeter);
+	uint8_t subdivisions = metronomeSubdivision + 1u;
+	if (position == metronomePosition && beats == metronomeDotBeats &&
+		subdivisions == metronomeDotSubdivisions && metronomeAccent == metronomeDotAccent)
+		return;
+	metronomePosition = position;
+	metronomeDotBeats = beats;
+	metronomeDotSubdivisions = subdivisions;
+	metronomeDotAccent = metronomeAccent;
+	if (hWinMetronomeDots)
+		WM_InvalidateWindow(hWinMetronomeDots);
+}
+
+static void DrawMetronomeHeader(void)
+{
+	GUI_RECT statusText = metronomeStatusRect;
+	GUI_RECT bpmLabel = {436, 100, 510, 142};
+	GUI_COLOR statusColor = metronomeLinkError ? METRO_AMBER : (metronomeRunning ? METRO_TEAL : METRO_MUTED);
+	const char *status = MetronomeText()->status[metronomeLinkError ? 2 : metronomeRunning];
+	int width;
+
+	GUI_SetBkColor(SetUserColor(COLOR_BK));
+	GUI_Clear();
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawHLine(68, 0, 799);
+	GUI_SetFont(GUI_FONT_16_1);
+	width = GUI_GetStringDistX(status) + 35;
+	if (width < 111)
+		width = 111;
+	if (statusText.x1 - width > statusText.x0)
+		statusText.x0 = statusText.x1 - width;
+	GUI_SetColor(metronomeLinkError ? METRO_AMBER_DARK : (metronomeRunning ? METRO_TEAL_DARK : METRO_IDLE_DOT));
+	GUI_FillRoundedRect(statusText.x0, statusText.y0, statusText.x1, statusText.y1, 14);
+	GUI_SetColor(statusColor);
+	GUI_FillCircle(statusText.x0 + 13, 35, 4);
+	statusText.x0 += 25;
+	GUI_SetTextMode(GUI_TM_TRANS);
+	GUI_DispStringInRect(status, &statusText, GUI_TA_LEFT | GUI_TA_VCENTER);
+	GUI_SetFont(GUI_FONT_20_ASCII);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect("BPM", &bpmLabel, GUI_TA_LEFT | GUI_TA_VCENTER);
+}
+
+static void LocalizeMetronomePanel(WM_HWIN window)
+{
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_BACK), LoadString(STATIC_STR_BACK));
+	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_TITLE), MetronomeText()->title);
+	metronomePanelDirty = 1;
+}
 
 static void RefreshMetronomePanel(WM_HWIN window)
 {
-	static const char *const notes[] = {"Note: Quarter", "Note: Eighth", "Note: Triplet", "Note: Sixteenth"};
-	static const char *const meters[] = {"Meter: 3/4", "Meter: 4/4", "Meter: 6/4"};
-	static const char *const sounds[] = {"Sound: Click", "Sound: Wood", "Sound: Beep"};
-	char bpm[8];
+	char bpm[4];
 
-	sprintf(bpm, "%u BPM", (unsigned int)metronomeBpm);
+	snprintf(bpm, sizeof(bpm), "%u", (unsigned int)metronomeBpm);
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_BPM), bpm);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_SUBDIVISION), notes[metronomeSubdivision]);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_METER), meters[metronomeMeter]);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_SOUND), sounds[metronomeSound]);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_ACCENT), metronomeAccent ? "Accent: On" : "Accent: Off");
-	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE), metronomeRunning ? "Stop" : "Start");
-	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_STATUS),
-		metronomeLinkError ? "DSP link error" : (metronomeRunning ? "Running" : "Stopped"));
+	for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
+		WM_InvalidateWindow(WM_GetDialogItem(window, id));
+	WM_InvalidateRect(window, &metronomeStatusRect);
 	metronomePanelDirty = 0;
 }
 
@@ -201,28 +450,28 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 	{
 	case WM_INIT_DIALOG:
 	{
-		WM_HWIN back = WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK);
-
-		WINDOW_SetBkColor(message->hWin, SetUserColor(COLOR_BK));
-		BUTTON_SetFont(back, &GUI_Fontmp100ENCNRegular34);
-		BUTTON_SetText(back, LoadString(STATIC_STR_BACK));
-		BUTTON_SetSkin(back, _DrawSkinFlex_TitleBTN);
-		for (int id = ID_TEXT_METRONOME_TITLE; id <= ID_TEXT_METRONOME_STATUS; ++id)
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), DrawMetronomeButton);
+		for (int id = ID_TEXT_METRONOME_TITLE; id <= ID_TEXT_METRONOME_BPM; ++id)
 		{
 			WM_HWIN text = WM_GetDialogItem(message->hWin, id);
-			TEXT_SetFont(text, &GUI_Fontmp100ENCNRegular34);
+			TEXT_SetFont(text, id == ID_TEXT_METRONOME_BPM ?
+				&GUI_Fontmp100ENCNRegular60 : &GUI_Fontmp100ENCNRegular34);
 			TEXT_SetTextColor(text, SetUserColor(COLOR_TEXT_LIGHT));
-			TEXT_SetTextAlign(text, GUI_TA_HCENTER | GUI_TA_VCENTER);
+			TEXT_SetTextAlign(text, GUI_TA_VCENTER | (id == ID_TEXT_METRONOME_BPM ? GUI_TA_RIGHT : GUI_TA_HCENTER));
 		}
-		for (int id = ID_BUTTON_METRONOME_MINUS10; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
-		{
-			WM_HWIN button = WM_GetDialogItem(message->hWin, id);
-			BUTTON_SetFont(button, &GUI_Fontmp100ENCNRegular30);
-			BUTTON_SetSkin(button, _DrawSkinFlex_TitleBTN);
-		}
+		for (int id = ID_BUTTON_METRONOME_MINUS5; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
+			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
+
+		UpdateMetronomeDots(METRONOME_POSITION_INVALID);
+		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, METRO_DOTS_W, METRO_DOTS_H,
+			message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeDotsCallback, 0);
+		LocalizeMetronomePanel(message->hWin);
 		RefreshMetronomePanel(message->hWin);
 		break;
 	}
+	case WM_PAINT:
+		DrawMetronomeHeader();
+		break;
 	case WM_NOTIFY_PARENT:
 		if (message->Data.v != WM_NOTIFICATION_RELEASED)
 			break;
@@ -235,8 +484,8 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		case ID_BUTTON_METRONOME_TOGGLE:
 			metronomeToggleRequested = 1;
 			return;
-		case ID_BUTTON_METRONOME_MINUS10:
-			AdjustMetronomeBpm(-10);
+		case ID_BUTTON_METRONOME_MINUS5:
+			AdjustMetronomeBpm(-5);
 			break;
 		case ID_BUTTON_METRONOME_MINUS1:
 			AdjustMetronomeBpm(-1);
@@ -244,8 +493,8 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		case ID_BUTTON_METRONOME_PLUS1:
 			AdjustMetronomeBpm(1);
 			break;
-		case ID_BUTTON_METRONOME_PLUS10:
-			AdjustMetronomeBpm(10);
+		case ID_BUTTON_METRONOME_PLUS5:
+			AdjustMetronomeBpm(5);
 			break;
 		case ID_BUTTON_METRONOME_SUBDIVISION:
 			metronomeSubdivision = (metronomeSubdivision + 1u) % METRONOME_SUBDIVISION_COUNT;
@@ -283,12 +532,14 @@ static uint8_t SendMetronomeStop(void)
 {
 	uint16_t config = MetronomeConfig(0);
 	metronomeRunning = 0;
-	return ADSP_SetMetronome(config) || ADSP_SetMetronome(config);
+	return ADSP_SetMetronome(config, 0, NULL) || ADSP_SetMetronome(config, 0, NULL);
 }
 
 static void ServiceMetronomePanel(void)
 {
+	uint32_t now = GetSysTime();
 	uint16_t config = MetronomeConfig(1);
+	uint8_t position = metronomePosition;
 	uint8_t toggle = metronomeToggleRequested;
 	metronomeToggleRequested = 0;
 
@@ -298,15 +549,18 @@ static void ServiceMetronomePanel(void)
 		metronomePanelDirty = 1;
 	}
 	else if (toggle || (metronomeRunning && (config != metronomeConfigSent ||
-		GetSysTime() - metronomeLastSend >= METRONOME_REFRESH_MS)))
+		now - metronomeLastSend >= METRONOME_REFRESH_MS)))
 	{
-		if (ADSP_SetMetronome(config))
+		/* Count from the request start, not the ACK, so waiting on SPI
+		 * doesn't extend the poll interval. No polls while stopped.
+		 */
+		metronomeLastSend = now;
+		if (ADSP_SetMetronome(config, toggle, &position))
 		{
 			metronomePanelDirty |= !metronomeRunning;
 			metronomeRunning = 1;
 			metronomeLinkError = 0;
 			metronomeConfigSent = config;
-			metronomeLastSend = GetSysTime();
 		}
 		else
 		{
@@ -317,6 +571,7 @@ static void ServiceMetronomePanel(void)
 		}
 	}
 
+	UpdateMetronomeDots(metronomeRunning ? position : METRONOME_POSITION_INVALID);
 	if (metronomePanelDirty)
 		RefreshMetronomePanel(hWinMetronomePanel);
 }
@@ -331,6 +586,7 @@ static void CloseMetronomePanel(void)
 	{
 		GUI_EndDialog(hWinMetronomePanel, 0);
 		hWinMetronomePanel = 0;
+		hWinMetronomeDots = 0;
 	}
 }
 
@@ -921,6 +1177,7 @@ static void _cbDialog(WM_MESSAGE * pMsg)
 		BUTTON_SetSkin(hItem, _DrawSkinFlex_TitleBTN);
 
 		hItem = WM_GetDialogItem(pMsg->hWin, ID_BUTTON_METRONOME);
+		BUTTON_SetText(hItem, MetronomeText()->title);
 		BUTTON_SetFont(hItem, &GUI_Fontmp100ENCNRegular34);
 		BUTTON_SetSkin(hItem, _DrawSkinFlex_TitleBTN);
 
@@ -1454,6 +1711,14 @@ void GlobalWork1ms(void)
 	Getlanguagetype(&language);
 	if (language != language_pre)
 	{
+		hItem = WM_GetDialogItem(hWinGlobalWork, ID_BUTTON_METRONOME);
+		BUTTON_SetText(hItem, MetronomeText()->title);
+		if (hWinMetronomePanel)
+		{
+			LocalizeMetronomePanel(hWinMetronomePanel);
+			if (hWinMetronomeDots)
+				WM_InvalidateWindow(hWinMetronomeDots);
+		}
 		hItem = WM_GetDialogItem(hWinGlobalWork, ID_BUTTON_0);
 		BUTTON_SetText(hItem, LoadString(STATIC_STR_BACK));
 		hItem = WM_GetDialogItem(hWinGlobalWork, ID_TEXT_0);

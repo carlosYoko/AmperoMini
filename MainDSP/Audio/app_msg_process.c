@@ -83,7 +83,8 @@ void init_param(void)
 
 __IO uint16_t tmp_check;
 
-void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_data, uint8_t ack)
+static void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_data,
+                            uint8_t ack, uint8_t metronome_position)
 {
     uint16_t algor_type = 0;
     uint16_t algor = 0;
@@ -130,11 +131,14 @@ void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_d
         case ADDR_SET_ALGOR_SEQUENCE:
         case ADDR_SET_CAB_ISOLATE:
         case ADDR_SET_DRUM_BPM:
-        case ADDR_SET_METRONOME:
         case ADDR_SET_DRUMLOOP_SYNC:
         case ADDR_SET_GLOBAL_EQ:
         case ADDR_SET_PAL_POSITION:
             send_data[count++] = ack;
+            break;
+        case ADDR_SET_METRONOME:
+            send_data[count++] = ack;
+            send_data[count++] = metronome_position;
             break;
         case ADDR_CHECK_DRUM_PIN:            
             tmp_state = (uint16_t)rec_data[count++] & 0x0000000f;
@@ -593,6 +597,7 @@ void MIDI_parse(void)
 {
     uint8_t cmd = 0;
     uint8_t ack = 1;
+    uint8_t metronome_position = METRONOME_POSITION_INVALID;
     uint32_t addr = 0;
     uint16_t size = 0;
     uint16_t check = 0;
@@ -672,11 +677,11 @@ void MIDI_parse(void)
             config |= (uint16_t)((uint16_t)nibble << (4u * i));
         }
         if (ack)
-            ack = metronome_set_config(config);
+            ack = metronome_set_config(config, MIDI_rec.buff[MIDI_HEAD_SIZE + 4], &metronome_position);
     }
 
     memset((void*)MIDI_send.buff, 0, MIDI_BUFF_MAX);
-    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, ack);
+    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, ack, metronome_position);
 
     MIDI_send.timeout= 500*100;
 

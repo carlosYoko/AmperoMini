@@ -19,6 +19,7 @@
 void MP100LpspiDMAInit(void);
 uint8_t SendData(uint8_t *data, uint32_t len, uint8_t flag);
 uint8_t ReceiveData(uint8_t *data, uint32_t len, uint8_t flag);
+uint8_t ExchangeControlData(uint8_t *tx, uint8_t *rx, uint32_t len, uint32_t timeout_ms);
 
 void SendIsrProcess(void);
 

@@ -136,7 +136,7 @@ uint8_t ADSP_GetInputGain(uint16_t *Gain);
 uint8_t ADSP_SetInputGain(uint16_t Gain);
 
 uint8_t ADSP_SetDrumBPM(uint16_t bpm);
-uint8_t ADSP_SetMetronome(uint16_t config);
+uint8_t ADSP_SetMetronome(uint16_t config, uint8_t restart, uint8_t *position);
 
 uint8_t ADSP_GetLoopPlayVol(uint16_t *LoopVol);
 uint8_t ADSP_SetLoopPlayVol(uint16_t LoopVol);

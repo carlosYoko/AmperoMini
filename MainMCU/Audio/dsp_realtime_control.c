@@ -2303,24 +2303,33 @@ uint8_t ADSP_SetDrumBPM(uint16_t bpm)
     return ack;
 }
 
-uint8_t ADSP_SetMetronome(uint16_t config)
+uint8_t ADSP_SetMetronome(uint16_t config, uint8_t restart, uint8_t *position)
 {
+    /* Run polling has a short budget; on stop allow the slave's previous
+     * ACK wait (50 ms) and reset delay (10 ms) to clear before retrying.
+     */
+    uint32_t timeout_ms = (config & METRONOME_ENABLED) ? 12u : 65u;
     memset(SPI_SendPack, 0, SPI_BUFF_LEN);
     memset(SPI_RecPack, 0, SPI_BUFF_LEN);
 
     for (unsigned int i = 0; i < 4u; ++i)
         SPI_SendPack[MIDI_HEAD_SIZE + i] = (uint8_t)((config >> (4u * i)) & 0x0fu);
+    SPI_SendPack[MIDI_HEAD_SIZE + 4] = restart;
 
     SPI_PackageData(SPI_SendPack, MIDI_REQUEST_DATA, ADDR_SET_METRONOME, SPI_BUFF_LEN);
-    if (SPI_SendData(SPI_SendPack, SPI_BUFF_LEN, 1))
+    if (ExchangeControlData(SPI_SendPack, SPI_RecPack, SPI_BUFF_LEN, timeout_ms) ||
+        !SPI_ParseData(SPI_RecPack, ADDR_SET_METRONOME, SPI_BUFF_LEN) ||
+        SPI_RecPack[8] != MIDI_REQUEST_DATA ||
+        memcmp(&SPI_RecPack[13], &SPI_SendPack[13], 4) != 0 ||
+        SPI_RecPack[MIDI_HEAD_SIZE] != 1)
         return 0;
 
-    /* Read the driver status directly: SPI_StartRxData masks receive errors. */
-    if (ReceiveData(SPI_RecPack, SPI_BUFF_LEN, 1))
+    uint8_t pulse = SPI_RecPack[MIDI_HEAD_SIZE + 1];
+    if (!metronome_valid_position(config, pulse))
         return 0;
-
-    return SPI_ParseData(SPI_RecPack, ADDR_SET_METRONOME, SPI_BUFF_LEN) &&
-           SPI_RecPack[MIDI_HEAD_SIZE] == 1;
+    if (position)
+        *position = pulse;
+    return 1;
 }
 
 uint8_t ADSP_SetGlobalEQ(uint16_t OFFON, uint16_t *Param)

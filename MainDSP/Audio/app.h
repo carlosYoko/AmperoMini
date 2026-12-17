@@ -334,7 +334,7 @@ extern uint8_t overload_cnt;
 void remarks_task(void);
 
 void init_param(void);
-uint8_t metronome_set_config(uint16_t config);
+uint8_t metronome_set_config(uint16_t config, uint8_t restart, uint8_t *position);
 void MIDI_enable(void);
 void MIDI_rec_timeout(void);
 void MIDI_send_timeout(void);
