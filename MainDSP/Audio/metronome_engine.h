@@ -392,8 +392,18 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
      * late uses floor(phase / increment), early uses ceil(distance / increment).
      * No divisions or separate clock per frame. Run settings require a
      * constant tempo for the analysis modes. */
-    const uint32_t match = (METRONOME_SAMPLE_RATE * PRACTICE_MATCH_MS) / 1000u;
-    const uint32_t on_time = (METRONOME_SAMPLE_RATE * PRACTICE_ON_TIME_MS) / 1000u;
+    const uint32_t pulse_frames = mode == METRONOME_ANALYSIS_PICKING ?
+                                  METRONOME_MINUTE_SAMPLES / engine->increment : 0u;
+    uint32_t match = (METRONOME_SAMPLE_RATE * PRACTICE_MATCH_MS) / 1000u;
+    uint32_t on_time = (METRONOME_SAMPLE_RATE * PRACTICE_ON_TIME_MS) / 1000u;
+    /* Keep a gap between adjacent windows at fast subdivisions, and leave
+     * room for early/late feedback outside the on-time band. */
+    const uint32_t match_cap = pulse_frames * 9u / 20u;
+    const uint32_t on_time_cap = pulse_frames / 3u;
+    if (match > match_cap)
+        match = match_cap;
+    if (on_time > on_time_cap)
+        on_time = on_time_cap;
     const uint32_t late_end = (match + 1u) * engine->increment;
     const uint32_t late_on_end = (on_time + 1u) * engine->increment;
     const uint32_t early_start = METRONOME_MINUTE_SAMPLES - match * engine->increment;

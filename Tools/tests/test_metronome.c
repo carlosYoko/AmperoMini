@@ -717,7 +717,7 @@ static void test_picking(void)
     PracticeRun run = practice_start(METRONOME_ANALYSIS_PICKING);
     const uint32_t speed = 137u * 2u;
     const uint8_t classified[] = {METRONOME_ATTACK_EARLY, METRONOME_ATTACK_ON_TIME, METRONOME_ATTACK_LATE};
-    const int32_t offsets[] = {-950, 0, 850};
+    const int32_t offsets[] = {-2400, 0, 2400};
     practice_feed(&run, 2000, 300000, 1); /* Initial downbeat is unscored during priming. */
     assert(!practice_poll(&run, 0).analysis.hits);
     for (unsigned int i = 0; i < 3; ++i)
@@ -738,10 +738,10 @@ static void test_picking(void)
     /* Two strikes in one pulse window. Omit a renewal between the two and
      * discard the reply after the first; the second report contains totals. */
     uint32_t beat = expected_onset(5, speed);
-    practice_until(&run, beat - 1090u);
+    practice_until(&run, beat - 2300u);
     practice_feed(&run, 224, 400000, 1);
     (void)practice_poll(&run, 5);
-    practice_feed(&run, 1900, 0, 1);
+    practice_feed(&run, 3950, 0, 1);
     practice_feed(&run, 600, 500000, 1);
     data = practice_poll(&run, 7).analysis;
     assert(data.timing == METRONOME_ATTACK_EXTRA && data.hits == 1 && data.missed == 1 && data.extra == 2);
@@ -749,7 +749,7 @@ static void test_picking(void)
     beat = expected_onset(6, speed);
     practice_until(&run, beat - 128u);
     practice_feed(&run, 256, 700000, 0);
-    practice_until(&run, beat + 2000u);
+    practice_until(&run, beat + 3200u);
     data = practice_poll(&run, 8).analysis;
     assert(data.hits == 1 && data.missed == 1 && data.extra == 2); /* No fabricated miss. */
 
@@ -760,6 +760,43 @@ static void test_picking(void)
     MetronomeTelemetry idle = practice_poll(&run, 9);
     assert(idle.state == METRONOME_IDLE && !idle.analysis.hits && !idle.analysis.missed && !idle.analysis.extra);
     assert(!run.engine.analysis.window && !run.engine.analysis.detector.signal_hold);
+}
+
+static void test_picking_tolerance(void)
+{
+    const struct
+    {
+        uint16_t bpm;
+        uint8_t subdivision;
+        int16_t offset_ms;
+        uint8_t timing;
+    } cases[] = {
+        {120, 0, -35, METRONOME_ATTACK_ON_TIME}, {120, 0, 35, METRONOME_ATTACK_ON_TIME},
+        {120, 1, -35, METRONOME_ATTACK_ON_TIME}, {120, 1, 35, METRONOME_ATTACK_ON_TIME},
+        {120, 2, -35, METRONOME_ATTACK_ON_TIME}, {120, 2, 35, METRONOME_ATTACK_ON_TIME},
+        {120, 3, -35, METRONOME_ATTACK_ON_TIME}, {120, 3, 35, METRONOME_ATTACK_ON_TIME},
+        {250, 3, -19, METRONOME_ATTACK_ON_TIME}, {250, 3, 19, METRONOME_ATTACK_ON_TIME},
+        {250, 3, -23, METRONOME_ATTACK_EARLY}, {250, 3, 23, METRONOME_ATTACK_LATE},
+        {250, 3, 30, METRONOME_ATTACK_EXTRA} /* Between two independent scoring windows. */
+    };
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        PracticeRun run = {0};
+        const MetronomeSettings settings = {
+            .config = metronome_pack_config(cases[i].bpm, cases[i].subdivision, 1, 1, 0, 1),
+            .analysis = METRONOME_ANALYSIS_PICKING
+        };
+        run.command = metronome_publish(run.command, &settings, 1);
+        const uint32_t speed = cases[i].bpm * (cases[i].subdivision + 1u);
+        const int32_t offset = (int32_t)METRONOME_SAMPLE_RATE * cases[i].offset_ms / 1000;
+        practice_until(&run, (uint32_t)((int32_t)expected_onset(1, speed) + offset));
+        practice_feed(&run, 224, 400000, 1);
+        const MetronomeAnalysisTelemetry data = practice_poll(&run, 1).analysis;
+        assert(data.timing == cases[i].timing);
+        assert(data.hits == (cases[i].timing == METRONOME_ATTACK_ON_TIME));
+        assert(data.missed == (cases[i].timing == METRONOME_ATTACK_EXTRA));
+        assert(data.extra == (cases[i].timing == METRONOME_ATTACK_EXTRA));
+    }
 }
 
 static void test_analysis_wire(void)
@@ -1384,6 +1421,7 @@ int main(void)
     test_duration_and_training_expiry();
     test_dynamics();
     test_picking();
+    test_picking_tolerance();
     test_analysis_wire();
     test_bends();
     test_bend_wire();

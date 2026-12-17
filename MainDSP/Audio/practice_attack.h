@@ -11,8 +11,8 @@
 #define PRACTICE_REFRACTORY_CELLS 49u
 #define PRACTICE_START_CELLS 32u
 #define PRACTICE_SIGNAL_CELLS 138u
-#define PRACTICE_MATCH_MS 26u
-#define PRACTICE_ON_TIME_MS 12u
+#define PRACTICE_MATCH_MS 65u
+#define PRACTICE_ON_TIME_MS 40u
 
 typedef struct
 {
@@ -123,8 +123,8 @@ static inline void practice_inc(uint16_t *value)
         ++*value;
 }
 
-/* At most one non-overlapping window is open: the shortest pulse period
- * is 60 ms, greater than 2 * PRACTICE_MATCH_MS. The first onset in a usable
+/* At most one window is open: the scheduler caps its half-width at 45%
+ * of a pulse interval, leaving a gap. The first onset in a usable
  * window claims that pulse even when early/late. Invalid samples spoil a
  * window (no inferred miss); an already scored attack remains scored. */
 static inline void practice_score(PracticeAnalysis *analysis, uint8_t timing, uint8_t valid, uint8_t onset)

@@ -73,9 +73,11 @@ A changed timing setting starts a fresh DSP run at the first pulse; opening or c
 
 Start the click, wait for the **Count-in / Cuenta**, and play one picked attack per pulse (one per subdivision). The panel shows the latest detected attack's timing and totals for **On time**, **Missed**, and **Extra**. Attack timing uses the DSP's 44.1 kHz click scheduler, not when the MCU reads the result:
 
-- **On time:** within ±12 ms of the scheduled tick (529 frames on either side).
-- **Early/Late:** outside that band but within ±26 ms (1,146 frames on either side). It claims the pulse, but is neither an on-time hit nor a miss.
-- **Missed:** an uninterrupted window closes without a matched attack. **Extra:** an attack outside any window or an additional attack in a window already claimed. The first detected attack in each window wins; windows do not overlap even at 250 BPM in sixteenths.
+- **On time:** within ±40 ms of the scheduled tick, capped at one third of the interval between subdivision pulses.
+- **Early/Late:** outside the on-time band but within ±65 ms, capped at 45% of that interval. It claims the pulse, but is neither an on-time hit nor a miss.
+- **Missed:** an uninterrupted window closes without a matched attack. **Extra:** an attack outside any window or an additional attack in a window already claimed. The first detected attack in each window wins.
+
+For example, at 120 BPM in eighth notes the bands are ±40 ms and approximately ±65 ms. At 250 BPM in sixteenths, pulses are 60 ms apart, so the bands shrink to ±20 ms and ±27 ms and leave a gap between windows.
 
 There is no inference of pick direction. RX buffering, codec conversion and queued TX output can shift the comparison relative to the click heard at the output. There is no physical latency calibration yet; these are DSP timing bands, not an on-device accuracy claim.
 
