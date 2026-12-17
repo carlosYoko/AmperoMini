@@ -47,11 +47,11 @@ enum
 	PRACTICE_SPEED_TRAINER,
 	PRACTICE_SPEED_BURSTS,
 	PRACTICE_PICKING_COACH,
+	PRACTICE_PALM_MUTE,
 	PRACTICE_EXERCISES,
 	PRACTICE_SILENT_CLICK,
 	PRACTICE_BEND_TRAINER,
 	PRACTICE_DYNAMICS,
-	PRACTICE_STATISTICS,
 	PRACTICE_TILE_COUNT
 };
 
@@ -72,6 +72,10 @@ typedef struct
 	uint8_t analysis;
 } MetronomeProfile;
 
+#define PALM_MUTE_STEPS 4
+static const char palmMutePatterns[][PALM_MUTE_STEPS + 1] = {"X.X.", "XXXX", "X.XX", "XX.X", ".X.X", "O.XX"};
+static uint8_t palmMutePattern; /* MCU-only cue, independent of the DSP click. */
+
 static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 	[PRACTICE_METRONOME] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT},
 	[PRACTICE_SPEED_TRAINER] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT,
@@ -81,6 +85,8 @@ static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 		.pattern = {.mode = METRONOME_PATTERN_BURSTS, .rest_index = 1}},
 	[PRACTICE_PICKING_COACH] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT,
 		.analysis = METRONOME_ANALYSIS_PICKING, .training.lead_in = 1},
+	[PRACTICE_PALM_MUTE] = {.bpm = 120, .subdivision = PALM_MUTE_STEPS - 1, .meter = 1, .accent = 1,
+		.volume = METRONOME_VOLUME_DEFAULT, .training.lead_in = 1},
 	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT,
 		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}},
@@ -90,11 +96,12 @@ static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 		.analysis = METRONOME_ANALYSIS_DYNAMICS, .training.lead_in = 1}
 };
 static uint8_t metronomeMode;
-static PracticeStatistics practiceStatistics[PRACTICE_STATISTICS]; /* One summary per practice mode. */
+static PracticeStatistics practiceStatistics[PRACTICE_TILE_COUNT]; /* One summary per practice mode. */
 
 static int PracticeHasCountIn(void)
 {
-	return metronomeMode == PRACTICE_PICKING_COACH || metronomeMode == PRACTICE_DYNAMICS;
+	return metronomeMode == PRACTICE_PICKING_COACH || metronomeMode == PRACTICE_PALM_MUTE ||
+		metronomeMode == PRACTICE_DYNAMICS;
 }
 
 static int PracticeTileAvailable(int tile)
@@ -185,6 +192,7 @@ static uint8_t metronomePickerValue;
 #define ID_PRACTICE_STATS (ID_PRACTICE_VOLUME + 1)
 #define ID_PRACTICE_INFO (ID_PRACTICE_STATS + 1)
 #define ID_EXERCISE_OPTION_FIRST (ID_PRACTICE_INFO + 1)
+#define ID_PALM_PATTERN_FIRST (ID_EXERCISE_OPTION_FIRST + (int)GUI_COUNTOF(practiceExercises))
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -374,6 +382,9 @@ typedef struct
 	const char *bendBase;
 	const char *bendTarget;
 	const char *bendRecapture;
+	const char *statistics;
+	const char *palmSetup;
+	const char *palmLegend;
 } MetronomeStrings;
 
 static uint8_t PracticeSpanish(void)
@@ -387,8 +398,8 @@ static const MetronomeStrings *MetronomeText(void)
 {
 	static const MetronomeStrings english = {
 		"Practice Lab", "Practice Lab", "< BACK",
-		{"Metronome", "Speed Trainer", "Speed Bursts", "Picking Coach", "Exercises",
-			"Silent Click", "Bend Trainer", "Dynamics", "Statistics"},
+		{"Metronome", "Speed Trainer", "Speed Bursts", "Picking Coach", "Palm Mute", "Exercises",
+			"Silent Click", "Bend Trainer", "Dynamics"},
 		{"Available", "Not yet available"},
 		{"BURST PULSES", "REST PULSES", "EXERCISE"}, {"Burst", "Rest", "Click", "Silence"},
 		"%u.%u notes/s", "%u ms burst", "4 bars click / 4 bars silence",
@@ -410,12 +421,13 @@ static const MetronomeStrings *MetronomeText(void)
 		{"On time", "Missed", "Extra"}, "Attack intensity", {"No signal", "Waiting for attack"},
 		{"Play and hold one note without bending", "Bend that note toward the target"},
 		{"", "Input unavailable", "No signal", "Pitch not reliable", "Checking stability..."},
-		{"Below target", "In tune with target", "Above target"}, "Base", "Target", "Recapture base"
+		{"Below target", "In tune with target", "Above target"}, "Base", "Target", "Recapture base",
+		"Statistics", "Open low E (6th string) · 4/4 · Sixteenths", "X muted   O unmuted   . no attack"
 	};
 	static const MetronomeStrings spanish = {
 		"Lab de práctica", "Laboratorio de práctica", "< ATRAS",
-		{"Metrónomo", "Entrenador de velocidad", "Ráfagas de velocidad", "Técnica de púa", "Ejercicios",
-			"Clic silencioso", "Entrenador de bends", "Dinámica", "Estadísticas"},
+		{"Metrónomo", "Entrenador de velocidad", "Ráfagas de velocidad", "Técnica de púa", "Palm Mute", "Ejercicios",
+			"Clic silencioso", "Entrenador de bends", "Dinámica"},
 		{"Disponible", "Aún no disponible"},
 		{"PULSOS DE RÁFAGA", "PULSOS DE DESCANSO", "EJERCICIO"}, {"Ráfaga", "Descanso", "Clic", "Silencio"},
 		"%u,%u notas/s", "Ráfaga: %u ms", "4 compases con clic / 4 en silencio",
@@ -437,7 +449,8 @@ static const MetronomeStrings *MetronomeText(void)
 		{"A tiempo", "Omitidos", "Extra"}, "Intensidad de ataques", {"Sin señal", "Esperando ataque"},
 		{"Toca y mantén una sola nota sin estirar", "Estira esa nota hasta el objetivo"},
 		{"", "Entrada no disponible", "Sin señal", "Afinación no fiable", "Comprobando estabilidad..."},
-		{"Falta", "Dentro de la tolerancia", "Se pasó"}, "Base", "Objetivo", "Recapturar base"
+		{"Falta", "Dentro de la tolerancia", "Se pasó"}, "Base", "Objetivo", "Recapturar base",
+		"Estadísticas", "Mi grave al aire (6ª cuerda) · 4/4 · Semicorcheas", "X apagada   O sin apagar   . sin ataque"
 	};
 	return PracticeSpanish() ? &spanish : &english;
 }
@@ -450,11 +463,11 @@ static const GUI_WIDGET_CREATE_INFO practiceLabWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_SPEED_TRAINER, 279,  86, 242, 116, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_SPEED_BURSTS,  534,  86, 242, 116, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_PICKING_COACH,  24, 216, 242, 116, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_EXERCISES,     279, 216, 242, 116, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_SILENT_CLICK,  534, 216, 242, 116, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_BEND_TRAINER,   24, 346, 242, 116, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_DYNAMICS,      279, 346, 242, 116, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_STATISTICS,    534, 346, 242, 116, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_PALM_MUTE,     279, 216, 242, 116, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_EXERCISES,     534, 216, 242, 116, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_SILENT_CLICK,   24, 346, 242, 116, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_BEND_TRAINER,  279, 346, 242, 116, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TILE_FIRST + PRACTICE_DYNAMICS,      534, 346, 242, 116, 0, 0, 0},
 };
 
 static const GUI_WIDGET_CREATE_INFO practiceStatisticsWidgets[] =
@@ -463,7 +476,6 @@ static const GUI_WIDGET_CREATE_INFO practiceStatisticsWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_STATS_CANCEL, 24, 414, 368, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_STATS_RESET, 408, 414, 368, 54, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_INFO, 724, 7, 52, 54, 0, 0, 0},
 };
 
 static const GUI_WIDGET_CREATE_INFO practiceInfoWidgets[] =
@@ -479,22 +491,38 @@ static const GUI_WIDGET_CREATE_INFO practiceInfoWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_STATS, 598, 417, 178, 52, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_INFO, 724, 7, 52, 54, 0, 0, 0}
 
+#define PRACTICE_TEMPO_HEADER \
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0}, \
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 171, 12, 379, 46, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "-5", ID_BUTTON_METRONOME_MINUS5, 24, 83, 97, 60, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 131, 83, 97, 60, 0, 0, 0}, \
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 272, 82, 155, 62, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 572, 83, 97, 60, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "+5", ID_BUTTON_METRONOME_PLUS5, 679, 83, 97, 60, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 552, 10, 162, 48, 0, 0, 0}
+
 static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 {
-	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
-	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 171, 12, 379, 46, 0, 0, 0},
-	{BUTTON_CreateIndirect, "-5", ID_BUTTON_METRONOME_MINUS5, 24, 83, 97, 60, 0, 0, 0},
-	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 131, 83, 97, 60, 0, 0, 0},
-	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 272, 82, 155, 62, 0, 0, 0},
-	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 572, 83, 97, 60, 0, 0, 0},
-	{BUTTON_CreateIndirect, "+5", ID_BUTTON_METRONOME_PLUS5, 679, 83, 97, 60, 0, 0, 0},
+	PRACTICE_TEMPO_HEADER,
+
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_METER, 24, 279, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SUBDIVISION, 407, 279, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 24, 347, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 407, 347, 369, 58, 0, 0, 0},
 	PRACTICE_FOOTER,
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 552, 10, 162, 48, 0, 0, 0},
+};
+
+static const GUI_WIDGET_CREATE_INFO palmMutePanelWidgets[] =
+{
+	PRACTICE_TEMPO_HEADER,
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 0,  24, 279, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 1, 279, 279, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 2, 534, 279, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 3,  24, 347, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 4, 279, 347, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 5, 534, 347, 242, 58, 0, 0, 0},
+	PRACTICE_FOOTER,
 };
 
 static const GUI_WIDGET_CREATE_INFO bendPanelWidgets[] =
@@ -641,7 +669,9 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 		 metronomePicker == METRO_PICK_LEAD ? metronomeProfiles[metronomeMode].training.lead_in :
 		 MetronomeBaseOption(metronomePicker))) :
 		(id >= ID_METRO_MODE_FIRST && id < ID_METRO_FIELD_FIRST && id - ID_METRO_MODE_FIRST == metronomeDraft.mode);
-	int outline = selected || id == ID_BUTTON_METRONOME_TRAINING || (tile && !unavailable);
+	int palmChoice = id >= ID_PALM_PATTERN_FIRST && id < ID_PALM_PATTERN_FIRST + (int)GUI_COUNTOF(palmMutePatterns);
+	int outline = selected || (palmChoice && id - ID_PALM_PATTERN_FIRST == palmMutePattern) ||
+		id == ID_BUTTON_METRONOME_TRAINING || (tile && !unavailable);
 	int disabled = unavailable || (id == ID_BEND_RECAPTURE && !metronomeRunning) ||
 		(id >= ID_METRO_FIELD_FIRST && id < ID_METRO_FIELD_FIRST + 3 && !metronomeDraft.mode);
 	int pressed = BUTTON_IsPressed(item->hWin);
@@ -743,7 +773,7 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 			GUI_SetColor(primary ? METRO_INK : outline ? METRO_TEAL :
 				(id == ID_BEND_RECAPTURE && disabled ? METRO_MUTED : SetUserColor(COLOR_TEXT_LIGHT)));
 			GUI_SetFont(headingBack ? &GUI_Fontmp100ENCNRegular34 :
-				((choice && !exerciseChoice) || primary ? GUI_FONT_24B_1 : GUI_FONT_20B_1));
+				((choice && !exerciseChoice) || palmChoice || primary ? GUI_FONT_24B_1 : GUI_FONT_20B_1));
 			if (choice)
 			{
 				rect.x0 += 22;
@@ -901,6 +931,66 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	GUI_DispStringInRect(status, &caption, GUI_TA_HCENTER | GUI_TA_VCENTER);
 	DrawPracticeMetrics();
 	GUI_SetPenSize(pen);
+}
+
+static void PalmMuteMonitorCallback(WM_MESSAGE *message)
+{
+	if (message->MsgId != WM_PAINT)
+	{
+		WM_DefaultProc(message);
+		return;
+	}
+
+	const MetronomeStrings *s = MetronomeText();
+	const int playing = !metronomeLinkError && metronomeLive.state == METRONOME_PRACTICE &&
+		metronomeLive.position != METRONOME_POSITION_INVALID;
+	/* Position is the DSP's pulse within the 4/4 bar. The exercise repeats
+	 * each beat and never advances from the count-in or a local clock. */
+	const int cursor = playing ? metronomeLive.position % PALM_MUTE_STEPS : -1;
+	const char *status = s->status[metronomeLive.state];
+	GUI_COLOR statusColor = METRO_MUTED;
+	char label[112];
+	if (metronomeLinkError)
+	{
+		status = s->linkError;
+		statusColor = METRO_AMBER;
+	}
+	else if (metronomeLive.state == METRONOME_LEAD_IN)
+	{
+		snprintf(label, sizeof(label), PracticeSpanish() ? "Cuenta previa: %u/%u" : "Count-in: %u/%u",
+			(unsigned int)metronomeLive.lead_in_bar, (unsigned int)metronomeSent.training.lead_in);
+		status = label;
+		statusColor = METRO_AMBER;
+	}
+	else if (playing)
+	{
+		snprintf(label, sizeof(label), s->position, (unsigned int)metronomeLive.position / PALM_MUTE_STEPS + 1u,
+			4u, (unsigned int)cursor + 1u, (unsigned int)PALM_MUTE_STEPS);
+		status = label;
+		statusColor = METRO_TEAL;
+	}
+
+	GUI_RECT setup = {8, 3, 743, 31}, legend = {16, 79, 360, 105}, state = {361, 79, 735, 105};
+	DrawMetronomeMonitorCard(METRO_DOTS_W);
+	GUI_SetFont(GUI_FONT_20_1);
+	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+	GUI_DispStringInRect(s->palmSetup, &setup, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetFont(GUI_FONT_32B_1);
+	for (int i = 0; i < PALM_MUTE_STEPS; ++i)
+	{
+		const int x = 181 + 100 * i;
+		GUI_RECT cell = {x, 34, x + 89, 77};
+		char symbol[] = {palmMutePatterns[palmMutePattern][i], 0};
+		GUI_SetColor(i == cursor ? METRO_TEAL : SetUserColor(COLOR_BTN2_UNPRESSED));
+		GUI_FillRoundedRect(cell.x0, cell.y0, cell.x1, cell.y1, 8);
+		GUI_SetColor(i == cursor ? METRO_INK : SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_DispStringInRect(symbol, &cell, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	}
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(s->palmLegend, &legend, GUI_TA_LEFT | GUI_TA_VCENTER);
+	GUI_SetColor(statusColor);
+	GUI_DispStringInRect(status, &state, GUI_TA_RIGHT | GUI_TA_VCENTER);
 }
 
 static int DynamicsShowWaiting(const MetronomeTelemetry *data, uint8_t linkError)
@@ -1124,10 +1214,6 @@ static void LocalizePracticeStatistics(WM_HWIN window)
 	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_BACK), MetronomeText()->back);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_STATS_RESET), practiceResetConfirm ? s->confirm : s->reset);
 	BUTTON_SetText(cancel, MetronomeText()->cancel);
-	WM_HWIN info = WM_GetDialogItem(window, ID_PRACTICE_INFO);
-	BUTTON_SetText(info, "Info");
-	if (metronomeMode != PRACTICE_STATISTICS)
-		WM_HideWindow(info);
 	WM_HWIN reset = WM_GetDialogItem(window, ID_STATS_RESET);
 	if (metronomeRunning)
 		WM_HideWindow(reset);
@@ -1165,30 +1251,11 @@ static void DrawPracticeStatsRow(int y, int height, const char *label, const cha
 	GUI_DispStringInRect(value, &result, GUI_TA_LEFT | GUI_TA_VCENTER);
 }
 
-static PracticeSummary PracticeSummaryView(void)
-{
-	if (metronomeMode != PRACTICE_STATISTICS)
-		return practiceStatistics[metronomeMode].summary;
-	PracticeSummary total = practiceStatistics[PRACTICE_PICKING_COACH].summary;
-	total.bend_target = practiceStatistics[PRACTICE_BEND_TRAINER].summary.bend_target;
-	total.bend_cents = practiceStatistics[PRACTICE_BEND_TRAINER].summary.bend_cents;
-	total.frames = total.bars = 0;
-	for (int mode = 0; mode < PRACTICE_STATISTICS; ++mode)
-	{
-		const PracticeSummary *summary = &practiceStatistics[mode].summary;
-		total.frames = practice_stats_add(total.frames, summary->frames);
-		total.bars = practice_stats_add(total.bars, summary->bars);
-		total.partial |= summary->partial;
-	}
-	return total;
-}
-
 static void DrawPracticeStatistics(void)
 {
 	const MetronomeStrings *m = MetronomeText();
 	const PracticeStatsStrings *s = PracticeStatsText();
-	const PracticeSummary view = PracticeSummaryView();
-	const PracticeSummary *summary = &view;
+	const PracticeSummary *summary = &practiceStatistics[metronomeMode].summary;
 	const uint64_t seconds = summary->frames / METRONOME_SAMPLE_RATE;
 	const unsigned int ms = (unsigned int)(summary->frames % METRONOME_SAMPLE_RATE) * 1000u / METRONOME_SAMPLE_RATE;
 	GUI_RECT title = {185, 7, 615, 61};
@@ -1212,14 +1279,14 @@ static void DrawPracticeStatistics(void)
 		snprintf(value, sizeof(value), "%s: %u   |   %s: %u   |   %s: %u",
 			m->timingCounts[0], (unsigned int)summary->hits, m->timingCounts[1], (unsigned int)summary->missed,
 			m->timingCounts[2], (unsigned int)summary->extra);
-	if (metronomeMode == PRACTICE_PICKING_COACH || metronomeMode == PRACTICE_STATISTICS)
+	if (metronomeMode == PRACTICE_PICKING_COACH)
 		DrawPracticeStatsRow(176, 80, m->tiles[PRACTICE_PICKING_COACH], summary->picking_valid ? value : s->empty);
 	if (summary->bend_target)
 		snprintf(value, sizeof(value), "%s: +%u cents   |   %+d cents   |   %s", m->bendTarget,
 			(unsigned int)summary->bend_target, (int)summary->bend_cents,
 			m->bendResult[1 + metronome_bend_result(summary->bend_cents, summary->bend_target)]);
-	if (metronomeMode == PRACTICE_BEND_TRAINER || metronomeMode == PRACTICE_STATISTICS)
-		DrawPracticeStatsRow(metronomeMode == PRACTICE_STATISTICS ? 268 : 176, 80,
+	if (metronomeMode == PRACTICE_BEND_TRAINER)
+		DrawPracticeStatsRow(176, 80,
 			m->tiles[PRACTICE_BEND_TRAINER], summary->bend_target ? value : s->empty);
 	if (practiceResetConfirm || summary->partial)
 	{
@@ -1238,7 +1305,6 @@ static void PracticeStatisticsCallback(WM_MESSAGE *message)
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), DrawMetronomeButton);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_STATS_RESET), DrawMetronomeButton);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_STATS_CANCEL), DrawMetronomeButton);
-		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_PRACTICE_INFO), DrawMetronomeButton);
 		LocalizePracticeStatistics(message->hWin);
 		break;
 	case WM_PAINT:
@@ -1249,24 +1315,11 @@ static void PracticeStatisticsCallback(WM_MESSAGE *message)
 		{
 			int id = WM_GetId(message->hWinSrc);
 			if (id == ID_BUTTON_METRONOME_BACK)
-			{
-				if (metronomeMode == PRACTICE_STATISTICS)
-					metronomePanelRequested = 0;
-				else
-					practiceDetailsRequested = 0;
-			}
-			else if (id == ID_PRACTICE_INFO)
-				practiceDetailsRequested = 1;
+				practiceDetailsRequested = 0;
 			else if (!metronomeRunning && (id == ID_STATS_CANCEL || id == ID_STATS_RESET))
 			{
 				if (id == ID_STATS_RESET && practiceResetConfirm)
-				{
-					if (metronomeMode == PRACTICE_STATISTICS)
-						for (int mode = 0; mode < PRACTICE_STATISTICS; ++mode)
-							practice_stats_reset(&practiceStatistics[mode]);
-					else
-						practice_stats_reset(&practiceStatistics[metronomeMode]);
-				}
+					practice_stats_reset(&practiceStatistics[metronomeMode]);
 				practiceResetConfirm = id == ID_STATS_RESET && !practiceResetConfirm;
 				LocalizePracticeStatistics(message->hWin);
 			}
@@ -1285,22 +1338,22 @@ static void PracticeInfoCallback(WM_MESSAGE *message)
 		"Build speed by increasing the tempo in controlled steps.",
 		"Alternate fast bursts and rests to practise speed without staying tense.",
 		"Play one pick attack per pulse to practise timing.",
+		"On the open sixth string, use the edge of your picking hand near the bridge for X, lift it for O, and skip the attack on a dot.",
 		"Use alternating downstrokes and upstrokes, one note per pulse in the tab.",
 		"Keep the beat during silent bars and check it when the click returns.",
 		"Bend one note toward the chosen pitch interval.",
-		"Compare the strength of your attacks to practise an even touch.",
-		"Review your practice time, complete bars and last confirmed results."
+		"Compare the strength of your attacks to practise an even touch."
 	};
 	static const char *const es[PRACTICE_TILE_COUNT] = {
 		"Mantén un pulso constante al tempo y subdivisión que elijas.",
 		"Gana velocidad aumentando el tempo en pasos controlados.",
 		"Alterna ráfagas rápidas y descansos para practicar velocidad sin tensión.",
 		"Toca un ataque de púa por pulso para practicar la precisión rítmica.",
+		"En la sexta cuerda al aire, apoya el canto de la mano de la púa junto al puente para X, levántala para O y no ataques en el punto.",
 		"Sigue la tablatura alternando púa abajo y arriba, una nota por pulso.",
 		"Mantén el pulso en los compases mudos y compruébalo cuando vuelva el clic.",
 		"Estira la cuerda hasta alcanzar el intervalo elegido.",
-		"Compara la fuerza de tus ataques para practicar un toque uniforme.",
-		"Consulta el tiempo de práctica, los compases y los últimos resultados confirmados."
+		"Compara la fuerza de tus ataques para practicar un toque uniforme."
 	};
 	switch (message->MsgId)
 	{
@@ -1409,7 +1462,7 @@ static void RefreshPracticeFooter(WM_HWIN window)
 	snprintf(label, sizeof(label), "%s: %s", spanish ? "Volumen" : "Volume",
 		(const char *const[]){"0 dB", "+6 dB", "+12 dB", "+18 dB", "+24 dB"}[profile->volume]);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_VOLUME), label);
-	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_STATS), MetronomeText()->tiles[PRACTICE_STATISTICS]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_STATS), MetronomeText()->statistics);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_INFO), "Info");
 }
 
@@ -1480,8 +1533,10 @@ static void RefreshMetronomePanel(WM_HWIN window)
 		snprintf(bpm, sizeof(bpm), "%u", (unsigned int)(metronomeLive.bpm ?
 			metronomeLive.bpm : metronomeProfiles[metronomeMode].bpm));
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_BPM), bpm);
-	for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
-		WM_InvalidateWindow(WM_GetDialogItem(window, id));
+	if (metronomeMode != PRACTICE_PALM_MUTE)
+		for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
+			WM_InvalidateWindow(WM_GetDialogItem(window, id));
+	WM_InvalidateWindow(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE));
 	metronomePanelDirty = 0;
 }
 
@@ -1599,8 +1654,22 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 			TEXT_SetTextColor(text, SetUserColor(COLOR_TEXT_LIGHT));
 			TEXT_SetTextAlign(text, GUI_TA_VCENTER | (id == ID_TEXT_METRONOME_BPM ? GUI_TA_RIGHT : GUI_TA_HCENTER));
 		}
-		for (int id = ID_BUTTON_METRONOME_MINUS5; id <= ID_BUTTON_METRONOME_TRAINING; ++id)
+		for (int id = ID_BUTTON_METRONOME_MINUS5; id <= ID_BUTTON_METRONOME_PLUS5; ++id)
 			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_TRAINING), DrawMetronomeButton);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_TOGGLE), DrawMetronomeButton);
+		if (metronomeMode == PRACTICE_PALM_MUTE)
+		{
+			for (int i = 0; i < (int)GUI_COUNTOF(palmMutePatterns); ++i)
+			{
+				WM_HWIN button = WM_GetDialogItem(message->hWin, ID_PALM_PATTERN_FIRST + i);
+				BUTTON_SetSkin(button, DrawMetronomeButton);
+				BUTTON_SetText(button, palmMutePatterns[i]);
+			}
+		}
+		else
+			for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
+				BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
 
 		InitPracticeFooter(message->hWin);
 		if (metronomeMode != PRACTICE_SPEED_TRAINER && !PracticeHasCountIn())
@@ -1613,7 +1682,8 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		}
 		UpdateMetronomeLive(&metronomeLive, metronomeLinkError);
 		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, MetronomeDotsWidth(), METRO_DOTS_H,
-			message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeDotsCallback, 0);
+			message->hWin, WM_CF_SHOW | WM_CF_DISABLED,
+			metronomeMode == PRACTICE_PALM_MUTE ? PalmMuteMonitorCallback : MetronomeDotsCallback, 0);
 		if (metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE)
 			hWinMetronomeAnalysis = WM_CreateWindowAsChild(METRO_ANALYSIS_X, METRO_DOTS_Y, METRO_SPLIT_W, METRO_DOTS_H,
 				message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeAnalysisCallback, 0);
@@ -1627,10 +1697,25 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 			DrawPracticeTab();
 		break;
 	case WM_NOTIFY_PARENT:
-		if (message->Data.v != WM_NOTIFICATION_RELEASED || PracticeFooterAction(WM_GetId(message->hWinSrc)))
+	{
+		const int id = WM_GetId(message->hWinSrc);
+		if (message->Data.v != WM_NOTIFICATION_RELEASED || PracticeFooterAction(id))
 			break;
+		if (metronomeMode == PRACTICE_PALM_MUTE && id >= ID_PALM_PATTERN_FIRST &&
+			id < ID_PALM_PATTERN_FIRST + (int)GUI_COUNTOF(palmMutePatterns))
+		{
+			uint8_t previous = palmMutePattern;
+			palmMutePattern = id - ID_PALM_PATTERN_FIRST;
+			if (previous != palmMutePattern)
+			{
+				WM_InvalidateWindow(WM_GetDialogItem(message->hWin, ID_PALM_PATTERN_FIRST + previous));
+				WM_InvalidateWindow(message->hWinSrc);
+				WM_InvalidateWindow(hWinMetronomeDots);
+			}
+			break;
+		}
 
-		switch (WM_GetId(message->hWinSrc))
+		switch (id)
 		{
 		case ID_BUTTON_METRONOME_BACK:
 			metronomePanelRequested = 0;
@@ -1660,13 +1745,14 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		case ID_BUTTON_METRONOME_SUBDIVISION:
 		case ID_BUTTON_METRONOME_SOUND:
 		case ID_BUTTON_METRONOME_ACCENT:
-			metronomePickerRequested = MetronomePanelPicker(WM_GetId(message->hWinSrc));
+			metronomePickerRequested = MetronomePanelPicker(id);
 			return;
 		default:
 			return;
 		}
 		metronomePanelDirty = 1;
 		break;
+	}
 	default:
 		WM_DefaultProc(message);
 		break;
@@ -2176,7 +2262,7 @@ static void CloseMetronomePanel(void)
 	metronomeToggleRequested = bendRecaptureRequested = 0;
 	metronomeTrainingRequested = 0;
 	metronomePickerRequested = METRO_PICK_NONE;
-	if (metronomeMode < PRACTICE_STATISTICS && (metronomeRunning || metronomeLive.state == METRONOME_COMPLETE))
+	if (metronomeRunning || metronomeLive.state == METRONOME_COMPLETE)
 		metronomeLinkError = !SendMetronomeStop(NULL);
 
 	practiceDetailsRequested = 0;
@@ -2228,12 +2314,12 @@ static void ServicePracticeLab(void)
 	}
 	else if (!hWinMetronomePanel)
 	{
-		if (metronomeMode == PRACTICE_STATISTICS)
-			hWinMetronomePanel = GUI_CreateDialogBox(practiceStatisticsWidgets, GUI_COUNTOF(practiceStatisticsWidgets),
-				PracticeStatisticsCallback, hWinPracticeLab, 0, 0);
-		else if (metronomeMode == PRACTICE_BEND_TRAINER)
+		if (metronomeMode == PRACTICE_BEND_TRAINER)
 			hWinMetronomePanel = GUI_CreateDialogBox(bendPanelWidgets, GUI_COUNTOF(bendPanelWidgets),
 				BendPanelCallback, hWinPracticeLab, 0, 0);
+		else if (metronomeMode == PRACTICE_PALM_MUTE)
+			hWinMetronomePanel = GUI_CreateDialogBox(palmMutePanelWidgets, GUI_COUNTOF(palmMutePanelWidgets),
+				MetronomePanelCallback, hWinPracticeLab, 0, 0);
 		else
 			hWinMetronomePanel = GUI_CreateDialogBox(metronomePanelWidgets, GUI_COUNTOF(metronomePanelWidgets),
 				MetronomePanelCallback, hWinPracticeLab, 0, 0);
@@ -2242,8 +2328,7 @@ static void ServicePracticeLab(void)
 	}
 	else
 	{
-		if (metronomeMode != PRACTICE_STATISTICS)
-			ServiceMetronomePanel();
+		ServiceMetronomePanel();
 		ServicePracticeDetails();
 	}
 }
@@ -3355,9 +3440,7 @@ void GlobalWork1ms(void)
 		BUTTON_SetText(hItem, MetronomeText()->labMenu);
 		if (hWinPracticeLab)
 			LocalizePracticeLab(hWinPracticeLab);
-		if (hWinMetronomePanel && metronomeMode == PRACTICE_STATISTICS)
-			LocalizePracticeStatistics(hWinMetronomePanel);
-		else if (hWinMetronomePanel)
+		if (hWinMetronomePanel)
 		{
 			LocalizeMetronomePanel(hWinMetronomePanel);
 			if (hWinMetronomeDots)
@@ -3368,6 +3451,8 @@ void GlobalWork1ms(void)
 				RefreshMetronomeTraining(hWinMetronomeTraining);
 			if (hWinMetronomePicker)
 				LocalizeMetronomePicker(hWinMetronomePicker);
+			if (hWinPracticeDetails && practiceDetailsRequested == 2)
+				LocalizePracticeStatistics(hWinPracticeDetails);
 		}
 		hItem = WM_GetDialogItem(hWinGlobalWork, ID_BUTTON_0);
 		BUTTON_SetText(hItem, LoadString(STATIC_STR_BACK));

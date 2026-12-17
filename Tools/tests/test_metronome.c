@@ -1393,6 +1393,62 @@ static void test_attack_count_in(void)
     }
 }
 
+static void test_palm_mute_clock(void)
+{
+    /* The exercise is visual only: v7 already supports a plain count-in. */
+    const MetronomeSettings settings = {.config = metronome_pack_config(120, 3, 1, 1, 0, 1),
+        .training.lead_in = 1, .take_id = 1, .volume = METRONOME_VOLUME_DEFAULT};
+    MetronomeSettings decoded;
+    uint8_t wire[METRONOME_REQUEST_BYTES], restart;
+    uint16_t token;
+    metronome_encode_request(wire, &settings, 1, 11);
+    assert(metronome_decode_request(wire, &decoded, &restart, &token));
+    assert(restart && token == 11 && metronome_same_settings(&decoded, &settings));
+
+    PracticeRun run = {0};
+    PracticeStatistics stats = {0};
+    run.command = metronome_publish(run.command, &decoded, restart);
+    practice_stats_begin(&stats, decoded.take_id, decoded.analysis);
+    assert(practice_poll(&run, 12).state == METRONOME_PENDING);
+    const unsigned int speed = 120u * 4u, pulses_per_bar = 16u;
+    const uint32_t bar = expected_onset(pulses_per_bar, speed);
+    uint32_t onset = 0, pulse = 0, next = expected_onset(1, speed);
+    while (run.frame < 2u * bar)
+    {
+        int32_t out[FRAMES * 2u] = {0};
+        const uint32_t remaining = 2u * bar - run.frame;
+        const uint32_t count = remaining < FRAMES ? remaining : FRAMES;
+        if (run.frame % (21u * FRAMES) == 0)
+            run.command = metronome_publish(run.command, &decoded, 0);
+        metronome_mix(&run.engine, &run.command, out, count, 0);
+        for (uint32_t j = 0; j < count; ++j)
+        {
+            if (run.frame + j == next)
+            {
+                onset = next;
+                next = expected_onset(++pulse + 1u, speed);
+            }
+            const uint32_t age = run.frame + j - onset;
+            const int32_t sample = age < TICK_FRAMES ? tones[pulse % pulses_per_bar ? 0 : BELL][2u * age] : 0;
+            const int32_t tick = sample * (1 << settings.volume);
+            assert(out[2u * j] == tick && out[2u * j + 1u] == tick);
+        }
+        run.frame += count;
+        const MetronomeTelemetry live = practice_poll(&run, 13);
+        const int in_count = run.frame <= bar;
+        assert(live.state == (in_count ? METRONOME_LEAD_IN : METRONOME_PRACTICE));
+        assert(live.position == pulse % pulses_per_bar && live.lead_in_bar == in_count);
+        assert(live.take.frames == (in_count ? 0 : run.frame - bar));
+        assert(live.take.bars == (run.frame == 2u * bar));
+        practice_stats_receive(&stats, decoded.take_id, &live, 200);
+    }
+    const MetronomeTelemetry final = stats_stop(&run, metronome_no_telemetry(0), 14);
+    assert(final.position == METRONOME_POSITION_INVALID && final.take.state == METRONOME_TAKE_CLOSED);
+    practice_stats_receive(&stats, decoded.take_id, &final, 200);
+    assert(stats.summary.frames == bar && stats.summary.bars == 1 && !stats.open);
+    assert(!stats.summary.picking_valid && !stats.summary.bend_target && !stats.summary.partial);
+}
+
 int main(void)
 {
     test_config();
@@ -1431,6 +1487,7 @@ int main(void)
     test_mode_timer_and_cue();
     test_live_volume();
     test_attack_count_in();
+    test_palm_mute_clock();
     puts("metronome, practice analysis, statistics and protocol tests passed");
     return 0;
 }
