@@ -20,7 +20,7 @@ static WM_HWIN hWinMetronomeAnalysis;
 static WM_HWIN hWinMetronomeTraining;
 static WM_HWIN hWinMetronomePicker;
 static WM_HWIN hWinPracticeDetails;
-static uint8_t practiceDetailsRequested;
+static uint8_t practiceDetailsRequested; /* 1 Info, 2 Statistics. */
 static MetronomeTelemetry metronomeLive = {.position = METRONOME_POSITION_INVALID};
 static uint8_t metronomeDotBeats;
 static uint8_t metronomeDotSubdivisions;
@@ -175,6 +175,7 @@ static uint8_t metronomePickerValue;
 #define ID_PRACTICE_TIMER (ID_STATS_CANCEL + 1)
 #define ID_PRACTICE_VOLUME (ID_PRACTICE_TIMER + 1)
 #define ID_PRACTICE_STATS (ID_PRACTICE_VOLUME + 1)
+#define ID_PRACTICE_INFO (ID_PRACTICE_STATS + 1)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -434,19 +435,27 @@ static const GUI_WIDGET_CREATE_INFO practiceStatisticsWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_STATS_CANCEL, 24, 414, 368, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_STATS_RESET, 408, 414, 368, 54, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_INFO, 724, 7, 52, 54, 0, 0, 0},
+};
+
+static const GUI_WIDGET_CREATE_INFO practiceInfoWidgets[] =
+{
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRO_PICKER, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
 };
 
 #define PRACTICE_FOOTER \
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 160, 52, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_TIMER, 194, 417, 208, 52, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_VOLUME, 412, 417, 176, 52, 0, 0, 0}, \
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_STATS, 598, 417, 178, 52, 0, 0, 0}
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_STATS, 598, 417, 178, 52, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_INFO, 724, 7, 52, 54, 0, 0, 0}
 
 static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 {
 	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
-	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 215, 12, 370, 46, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_TITLE, 171, 12, 379, 46, 0, 0, 0},
 	{BUTTON_CreateIndirect, "-5", ID_BUTTON_METRONOME_MINUS5, 24, 83, 97, 60, 0, 0, 0},
 	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 131, 83, 97, 60, 0, 0, 0},
 	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 272, 82, 155, 62, 0, 0, 0},
@@ -457,7 +466,7 @@ static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 24, 347, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 407, 347, 369, 58, 0, 0, 0},
 	PRACTICE_FOOTER,
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 590, 10, 186, 48, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 552, 10, 162, 48, 0, 0, 0},
 };
 
 static const GUI_WIDGET_CREATE_INFO bendPanelWidgets[] =
@@ -1062,6 +1071,10 @@ static void LocalizePracticeStatistics(WM_HWIN window)
 	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_BACK), MetronomeText()->back);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_STATS_RESET), practiceResetConfirm ? s->confirm : s->reset);
 	BUTTON_SetText(cancel, MetronomeText()->cancel);
+	WM_HWIN info = WM_GetDialogItem(window, ID_PRACTICE_INFO);
+	BUTTON_SetText(info, "Info");
+	if (metronomeMode != PRACTICE_STATISTICS)
+		WM_HideWindow(info);
 	WM_HWIN reset = WM_GetDialogItem(window, ID_STATS_RESET);
 	if (metronomeRunning)
 		WM_HideWindow(reset);
@@ -1172,6 +1185,7 @@ static void PracticeStatisticsCallback(WM_MESSAGE *message)
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), DrawMetronomeButton);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_STATS_RESET), DrawMetronomeButton);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_STATS_CANCEL), DrawMetronomeButton);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_PRACTICE_INFO), DrawMetronomeButton);
 		LocalizePracticeStatistics(message->hWin);
 		break;
 	case WM_PAINT:
@@ -1188,6 +1202,8 @@ static void PracticeStatisticsCallback(WM_MESSAGE *message)
 				else
 					practiceDetailsRequested = 0;
 			}
+			else if (id == ID_PRACTICE_INFO)
+				practiceDetailsRequested = 1;
 			else if (!metronomeRunning && (id == ID_STATS_CANCEL || id == ID_STATS_RESET))
 			{
 				if (id == ID_STATS_RESET && practiceResetConfirm)
@@ -1209,6 +1225,60 @@ static void PracticeStatisticsCallback(WM_MESSAGE *message)
 	}
 }
 
+static void PracticeInfoCallback(WM_MESSAGE *message)
+{
+	static const char *const en[PRACTICE_TILE_COUNT] = {
+		"Keep a steady beat at a tempo and subdivision of your choice.",
+		"Build speed by increasing the tempo in controlled steps.",
+		"Alternate fast bursts and rests to practise speed without staying tense.",
+		"Play one pick attack per pulse to practise timing.",
+		"Play the displayed guitar exercise to a steady click.",
+		"Keep the beat during silent bars and check it when the click returns.",
+		"Bend one note toward the chosen pitch interval.",
+		"Compare the strength of your attacks to practise an even touch.",
+		"Review your practice time, complete bars and last confirmed results."
+	};
+	static const char *const es[PRACTICE_TILE_COUNT] = {
+		"Mantén un pulso constante al tempo y subdivisión que elijas.",
+		"Gana velocidad aumentando el tempo en pasos controlados.",
+		"Alterna ráfagas rápidas y descansos para practicar velocidad sin tensión.",
+		"Toca un ataque de púa por pulso para practicar la precisión rítmica.",
+		"Toca el ejercicio de guitarra de la pantalla siguiendo un clic constante.",
+		"Mantén el pulso en los compases mudos y compruébalo cuando vuelva el clic.",
+		"Estira la cuerda hasta alcanzar el intervalo elegido.",
+		"Compara la fuerza de tus ataques para practicar un toque uniforme.",
+		"Consulta el tiempo de práctica, los compases y los últimos resultados confirmados."
+	};
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+	{
+		WM_HWIN back = WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK);
+		BUTTON_SetSkin(back, DrawMetronomeButton);
+		BUTTON_SetText(back, MetronomeText()->back);
+		break;
+	}
+	case WM_PAINT:
+	{
+		GUI_RECT title = {185, 7, 615, 61};
+		const char *sentence = (PracticeSpanish() ? es : en)[metronomeMode];
+		DrawMetronomeFrame();
+		GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_SetFont(&GUI_Fontmp100ENCNRegular34);
+		GUI_DispStringInRect(MetronomeText()->tiles[metronomeMode], &title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		GUI_SetFont(GUI_FONT_20_1);
+		GUI_DispStringInRectWrap(sentence, &(GUI_RECT){50, 105, 749, 379},
+			GUI_TA_HCENTER | GUI_TA_VCENTER, GUI_WRAPMODE_WORD);
+		break;
+	}
+	case WM_NOTIFY_PARENT:
+		if (message->Data.v == WM_NOTIFICATION_RELEASED && WM_GetId(message->hWinSrc) == ID_BUTTON_METRONOME_BACK)
+			practiceDetailsRequested = 0;
+		break;
+	default: WM_DefaultProc(message); break;
+	}
+}
+
 static void ServicePracticeDetails(void)
 {
 	if (!practiceDetailsRequested && hWinPracticeDetails)
@@ -1218,8 +1288,12 @@ static void ServicePracticeDetails(void)
 	}
 	else if (practiceDetailsRequested && !hWinPracticeDetails)
 	{
-		hWinPracticeDetails = GUI_CreateDialogBox(practiceStatisticsWidgets, GUI_COUNTOF(practiceStatisticsWidgets),
-			PracticeStatisticsCallback, hWinMetronomePanel, 0, 0);
+		if (practiceDetailsRequested == 1)
+			hWinPracticeDetails = GUI_CreateDialogBox(practiceInfoWidgets, GUI_COUNTOF(practiceInfoWidgets),
+				PracticeInfoCallback, hWinMetronomePanel, 0, 0);
+		else
+			hWinPracticeDetails = GUI_CreateDialogBox(practiceStatisticsWidgets, GUI_COUNTOF(practiceStatisticsWidgets),
+				PracticeStatisticsCallback, hWinMetronomePanel, 0, 0);
 		if (!hWinPracticeDetails)
 			practiceDetailsRequested = 0;
 	}
@@ -1252,7 +1326,7 @@ static void DrawPracticeTab(void)
 
 static void InitPracticeFooter(WM_HWIN window)
 {
-	for (int id = ID_PRACTICE_TIMER; id <= ID_PRACTICE_STATS; ++id)
+	for (int id = ID_PRACTICE_TIMER; id <= ID_PRACTICE_INFO; ++id)
 		BUTTON_SetSkin(WM_GetDialogItem(window, id), DrawMetronomeButton);
 }
 
@@ -1283,6 +1357,7 @@ static void RefreshPracticeFooter(WM_HWIN window)
 		(const char *const[]){"0 dB", "+6 dB", "+12 dB"}[profile->volume]);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_VOLUME), label);
 	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_STATS), MetronomeText()->tiles[PRACTICE_STATISTICS]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_INFO), "Info");
 }
 
 static int PracticeFooterAction(int id)
@@ -1290,7 +1365,8 @@ static int PracticeFooterAction(int id)
 	switch (id)
 	{
 	case ID_PRACTICE_TIMER: metronomePickerRequested = METRO_PICK_DURATION; break;
-	case ID_PRACTICE_STATS: practiceDetailsRequested = 1; break;
+	case ID_PRACTICE_STATS: practiceDetailsRequested = 2; break;
+	case ID_PRACTICE_INFO: practiceDetailsRequested = 1; break;
 	case ID_PRACTICE_VOLUME:
 	{
 		MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
@@ -2018,7 +2094,7 @@ static void ServiceMetronomePanel(void)
 	if (metronomePanelDirty)
 	{
 		RefreshMetronomePanel(hWinMetronomePanel);
-		if (hWinPracticeDetails && practiceDetailsRequested)
+		if (hWinPracticeDetails && practiceDetailsRequested == 2)
 			LocalizePracticeStatistics(hWinPracticeDetails);
 	}
 	ServiceMetronomeDialogs();
