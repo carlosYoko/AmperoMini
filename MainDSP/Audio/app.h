@@ -355,7 +355,7 @@ void algorithm_process(int32_t *data);
 void init_codec(void);
 void codec_enable(void);
 void codec_disable(void);
-void I2S1_receive_ISR(int sig_int);
+void I2S1_receive_ISR(int sig_int, uint8_t input_valid);
 void I2S2_receive_ISR(int sig_int);
 void I2S3_receive_ISR(int sig_int);
 void I2S1_send_ISR(int sig_int);

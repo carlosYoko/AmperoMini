@@ -1,7 +1,7 @@
 #ifndef METRONOME_ENGINE_H
 #define METRONOME_ENGINE_H
 
-#include "../../Components/Metronome/metronome_config.h"
+#include "practice_attack.h"
 
 #define METRONOME_SAMPLE_RATE 44100u
 #define METRONOME_MINUTE_SAMPLES (60u * METRONOME_SAMPLE_RATE)
@@ -49,6 +49,7 @@ typedef struct
     uint8_t lead_in_left;
     uint8_t measures_to_step;
     uint8_t terminal;
+    PracticeAnalysis analysis;
 } MetronomeEngine;
 
 #define METRONOME_OSC_STEP(hz) (((hz) * 65536u + METRONOME_SAMPLE_RATE / 2u) / METRONOME_SAMPLE_RATE)
@@ -94,6 +95,9 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
         return;
     if (command->start != engine->command.start)
         engine->terminal = 0;
+    if (engine->command.settings.analysis &&
+        (!engine->lease_samples || command->revision != engine->command.revision))
+        engine->analysis = (PracticeAnalysis){0};
 
     if (!(config & METRONOME_ENABLED) || engine->terminal)
     {
@@ -106,6 +110,8 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             metronome_set_bpm(engine, config, metronome_bpm(config));
             engine->pulses_per_bar = metronome_pulses_per_bar(config);
             engine->phase = METRONOME_MINUTE_SAMPLES; /* Immediate downbeat on start or edit. */
+            if (command->settings.analysis)
+                practice_prime(&engine->analysis, PRACTICE_START_CELLS);
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
             engine->cycle_step = 0;
@@ -247,8 +253,9 @@ static inline int32_t metronome_mix_sample(int32_t sample, int32_t tick)
     return sample;
 }
 
-static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand *command, int32_t *stereo,
-                                  uint32_t frames, uint8_t muted)
+static inline void metronome_process_block(MetronomeEngine *engine, const MetronomeCommand *command,
+                                            int32_t *stereo, const volatile int32_t *codec_input,
+                                            uint32_t frames, uint8_t muted)
 {
     metronome_receive(engine, command);
     if (frames > engine->lease_samples)
@@ -257,9 +264,53 @@ static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand
         return;
     engine->lease_samples -= frames;
     const uint8_t training = metronome_has_training(&engine->command.settings.training);
+    const uint8_t mode = engine->command.settings.analysis;
+    PracticeAnalysis *analysis = &engine->analysis;
+    if (mode && !codec_input)
+    {
+        /* No measurement from this block. Discard a partial peak and prime
+         * the detector on resume so a sustained note isn't a new onset. */
+        practice_prime(analysis, PRACTICE_REFRACTORY_CELLS);
+    }
+
+    /* Phase limits are exact sample distances from the scheduled tick:
+     * late uses floor(phase / increment), early uses ceil(distance / increment).
+     * No divisions or separate clock per frame. Run settings require a
+     * constant tempo for the analysis modes. */
+    const uint32_t match = (METRONOME_SAMPLE_RATE * PRACTICE_MATCH_MS) / 1000u;
+    const uint32_t on_time = (METRONOME_SAMPLE_RATE * PRACTICE_ON_TIME_MS) / 1000u;
+    const uint32_t late_end = (match + 1u) * engine->increment;
+    const uint32_t late_on_end = (on_time + 1u) * engine->increment;
+    const uint32_t early_start = METRONOME_MINUTE_SAMPLES - match * engine->increment;
+    const uint32_t early_on_start = METRONOME_MINUTE_SAMPLES - on_time * engine->increment;
 
     while (frames--)
     {
+        if (mode)
+        {
+            uint8_t onset = 0, level = 0;
+            const uint8_t valid = codec_input && !analysis->recovery;
+            if (codec_input)
+            {
+                /* Built-in guitar path uses the even/left codec slot. */
+                onset = practice_detect(&analysis->detector, codec_input[0], &level);
+                codec_input += 2;
+                if (analysis->recovery)
+                    --analysis->recovery;
+            }
+            if (mode == METRONOME_ANALYSIS_PICKING)
+            {
+                const uint32_t phase = engine->phase;
+                uint8_t timing = METRONOME_ATTACK_NONE;
+                if (phase >= early_start)
+                    timing = phase >= early_on_start ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_EARLY;
+                else if (phase < late_end)
+                    timing = phase < late_on_end ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_LATE;
+                practice_score(analysis, timing, valid, onset);
+            }
+            else if (valid && level)
+                practice_append_level(&analysis->data, level);
+        }
         int32_t tick = metronome_next_sample(engine);
         if (!muted && tick != 0)
         {
@@ -281,8 +332,21 @@ static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand
             }
         }
     }
-    if (training && !engine->lease_samples && !engine->terminal)
+    if (mode)
+    {
+        if (!engine->lease_samples)
+            engine->analysis = (PracticeAnalysis){0};
+        else
+            analysis->data.signal = analysis->detector.signal_hold != 0;
+    }
+    if ((training || mode) && !engine->lease_samples && !engine->terminal)
         engine->terminal = METRONOME_EXPIRED;
+}
+
+static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand *command, int32_t *stereo,
+                                  uint32_t frames, uint8_t muted)
+{
+    metronome_process_block(engine, command, stereo, 0, frames, muted);
 }
 
 /* Publish once per stereo block, after scheduling its samples. Do not expose
@@ -304,6 +368,8 @@ static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine
             snapshot.data.position = engine->position;
             snapshot.data.cycle_step = engine->cycle_step;
             snapshot.data.bpm = engine->bpm;
+            if (engine->command.settings.analysis)
+                snapshot.data.analysis = engine->analysis.data;
             snapshot.data.remaining_seconds = (engine->practice_left + METRONOME_SAMPLE_RATE - 1u) /
                                               METRONOME_SAMPLE_RATE;
             if (engine->lead_in_left)

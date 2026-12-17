@@ -119,11 +119,19 @@ typedef struct
     uint8_t rest_index;
 } MetronomePattern;
 
+enum
+{
+    METRONOME_ANALYSIS_NONE,
+    METRONOME_ANALYSIS_PICKING,
+    METRONOME_ANALYSIS_DYNAMICS
+};
+
 typedef struct
 {
     uint16_t config;
     MetronomeTraining training;
     MetronomePattern pattern;
+    uint8_t analysis;
 } MetronomeSettings;
 
 static inline uint8_t metronome_burst_pulses(uint8_t index)
@@ -162,6 +170,29 @@ enum
     METRONOME_EXPIRED
 };
 
+enum
+{
+    METRONOME_ATTACK_NONE,
+    METRONOME_ATTACK_EARLY,
+    METRONOME_ATTACK_ON_TIME,
+    METRONOME_ATTACK_LATE,
+    METRONOME_ATTACK_EXTRA
+};
+
+#define METRONOME_ATTACK_HISTORY 8u
+#define METRONOME_ATTACK_LEVEL_MAX 127u
+
+typedef struct
+{
+    uint16_t hits;   /* On-time attacks only. */
+    uint16_t missed;
+    uint16_t extra;
+    uint8_t timing;
+    uint8_t signal;
+    uint8_t count;
+    uint8_t levels[METRONOME_ATTACK_HISTORY]; /* Oldest first, zero if unused. */
+} MetronomeAnalysisTelemetry;
+
 typedef struct
 {
     uint16_t remaining_seconds;
@@ -170,6 +201,7 @@ typedef struct
     uint8_t bpm;
     uint8_t lead_in_bar; /* One-based, nonzero only during lead-in. */
     uint8_t cycle_step;  /* One-based pulse (bursts) or bar (silent click); 0 if not applicable. */
+    MetronomeAnalysisTelemetry analysis;
 } MetronomeTelemetry;
 
 static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
@@ -179,7 +211,7 @@ static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const 
            a->training.max_bpm == b->training.max_bpm &&
            a->training.duration_minutes == b->training.duration_minutes && a->training.lead_in == b->training.lead_in &&
            a->pattern.mode == b->pattern.mode && a->pattern.burst_index == b->pattern.burst_index &&
-           a->pattern.rest_index == b->pattern.rest_index;
+           a->pattern.rest_index == b->pattern.rest_index && a->analysis == b->analysis;
 }
 
 static inline uint8_t metronome_has_training(const MetronomeTraining *training)
@@ -216,20 +248,40 @@ static inline uint8_t metronome_valid_pattern(const MetronomeSettings *settings)
 static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
 {
     return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
-           metronome_valid_pattern(settings) &&
+           metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_DYNAMICS &&
+           (!settings->analysis || (settings->pattern.mode == METRONOME_PATTERN_CONTINUOUS &&
+                                    !metronome_has_training(&settings->training))) &&
            restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
 }
 
 static inline MetronomeTelemetry metronome_no_telemetry(uint16_t config)
 {
-    MetronomeTelemetry empty = {0, METRONOME_POSITION_INVALID,
-                               (config & METRONOME_ENABLED) ? METRONOME_PENDING : METRONOME_IDLE, 0, 0, 0};
+    MetronomeTelemetry empty = {.position = METRONOME_POSITION_INVALID,
+        .state = (config & METRONOME_ENABLED) ? METRONOME_PENDING : METRONOME_IDLE};
     return empty;
+}
+
+static inline uint8_t metronome_valid_analysis(uint8_t mode, const MetronomeAnalysisTelemetry *data)
+{
+    if (mode != METRONOME_ANALYSIS_PICKING && (data->hits || data->missed || data->extra || data->timing))
+        return 0;
+    if (data->timing > METRONOME_ATTACK_EXTRA || data->signal > (mode != METRONOME_ANALYSIS_NONE) ||
+        data->count > (mode == METRONOME_ANALYSIS_DYNAMICS ? METRONOME_ATTACK_HISTORY : 0u))
+        return 0;
+    for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
+    {
+        if (i < data->count ? (!data->levels[i] || data->levels[i] > METRONOME_ATTACK_LEVEL_MAX) : data->levels[i])
+            return 0;
+    }
+    return 1;
 }
 
 static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *settings, const MetronomeTelemetry *data)
 {
     const MetronomeTraining *training = &settings->training;
+    if (!metronome_valid_analysis((settings->config & METRONOME_ENABLED) && data->state == METRONOME_PRACTICE ?
+                                 settings->analysis : METRONOME_ANALYSIS_NONE, &data->analysis))
+        return 0;
     if (!(settings->config & METRONOME_ENABLED) || data->state == METRONOME_PENDING)
     {
         return data->state == metronome_no_telemetry(settings->config).state &&
@@ -268,9 +320,9 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 2u
-#define METRONOME_REQUEST_BYTES 20u
-#define METRONOME_REPLY_BYTES 16u
+#define METRONOME_WIRE_VERSION 3u
+#define METRONOME_REQUEST_BYTES 21u
+#define METRONOME_REPLY_BYTES 39u
 
 static inline void metronome_write_nibbles(volatile uint8_t *wire, unsigned int count, uint16_t value)
 {
@@ -310,6 +362,7 @@ static inline void metronome_encode_request(volatile uint8_t *wire, const Metron
     wire[17] = settings->pattern.mode;
     wire[18] = settings->pattern.burst_index;
     wire[19] = settings->pattern.rest_index;
+    wire[20] = settings->analysis;
 }
 
 static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, MetronomeSettings *settings,
@@ -329,6 +382,7 @@ static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, Met
     settings->pattern.mode = wire[17];
     settings->pattern.burst_index = wire[18];
     settings->pattern.rest_index = wire[19];
+    settings->analysis = wire[20];
     return metronome_valid_request(settings, *restart);
 }
 
@@ -344,6 +398,14 @@ static inline void metronome_encode_reply(volatile uint8_t *wire, uint8_t ack,
     metronome_write_nibbles(wire + 10, 4, token);
     wire[14] = METRONOME_WIRE_VERSION;
     wire[15] = data->cycle_step;
+    metronome_write_nibbles(wire + 16, 4, data->analysis.hits);
+    metronome_write_nibbles(wire + 20, 4, data->analysis.missed);
+    metronome_write_nibbles(wire + 24, 4, data->analysis.extra);
+    wire[28] = data->analysis.timing;
+    wire[29] = data->analysis.signal;
+    wire[30] = data->analysis.count;
+    for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
+        wire[31 + i] = data->analysis.levels[i];
 }
 
 static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const MetronomeSettings *settings,
@@ -359,6 +421,15 @@ static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const
     data->state = wire[2];
     data->lead_in_bar = wire[5];
     data->cycle_step = wire[15];
+    if (!metronome_read_nibbles(wire + 16, 4, &data->analysis.hits) ||
+        !metronome_read_nibbles(wire + 20, 4, &data->analysis.missed) ||
+        !metronome_read_nibbles(wire + 24, 4, &data->analysis.extra))
+        return 0;
+    data->analysis.timing = wire[28];
+    data->analysis.signal = wire[29];
+    data->analysis.count = wire[30];
+    for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
+        data->analysis.levels[i] = wire[31 + i];
     return metronome_valid_telemetry(settings, data);
 }
 

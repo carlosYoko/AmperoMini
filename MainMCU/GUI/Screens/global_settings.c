@@ -15,6 +15,7 @@ static WM_HWIN hWinGlobalWork;
 static WM_HWIN hWinPracticeLab;
 static WM_HWIN hWinMetronomePanel;
 static WM_HWIN hWinMetronomeDots;
+static WM_HWIN hWinMetronomeAnalysis;
 static WM_HWIN hWinMetronomeTraining;
 static WM_HWIN hWinMetronomePicker;
 static MetronomeTelemetry metronomeLive = {.position = METRONOME_POSITION_INVALID};
@@ -27,6 +28,7 @@ static uint8_t metronomeToggleRequested;
 static uint8_t metronomePanelDirty;
 static uint8_t metronomeRunning;
 static uint8_t metronomeLinkError;
+static uint8_t metronomePollMissed;
 static MetronomeSettings metronomeSent;
 static uint32_t metronomeLastSend;
 static uint8_t metronomeTrainingRequested;
@@ -59,25 +61,27 @@ typedef struct
 	MetronomeTraining training;
 	MetronomePattern pattern;
 	uint8_t exercise;
+	uint8_t analysis;
 } MetronomeProfile;
 
-static MetronomeProfile metronomeProfiles[PRACTICE_SILENT_CLICK + 1] = {
+static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 	[PRACTICE_METRONOME] = {.bpm = 120, .meter = 1, .accent = 1},
 	[PRACTICE_SPEED_TRAINER] = {.bpm = 120, .meter = 1, .accent = 1,
 		/* A zero max_bpm uses the firmware's 250 BPM ceiling. */
 		.training = {.mode = METRONOME_RAMP_MEASURES, .interval = 4, .step = 3}},
 	[PRACTICE_SPEED_BURSTS] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_BURSTS, .rest_index = 1}},
+	[PRACTICE_PICKING_COACH] = {.bpm = 120, .meter = 1, .accent = 1, .analysis = METRONOME_ANALYSIS_PICKING},
 	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1,
-		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}}
+		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}},
 };
 static uint8_t metronomeMode;
 
 static int PracticeTileAvailable(int tile)
 {
 	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS ||
-		tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK;
+		tile == PRACTICE_PICKING_COACH || tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK;
 }
 
 /* A picker choice updates only the draft until Apply (for training fields). */
@@ -247,11 +251,20 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 #define METRO_IDLE_DOT    0x00332b20u
 #define METRO_DOT_FRAME   0x006e6353u
 
+/* Let a stalled DSP reply time out (>50 ms) and reset (10 ms). */
+#define METRO_ANALYSIS_RETRY_MS 75u
 #define METRO_DOTS_X 24
 #define METRO_DOTS_Y 158
 #define METRO_DOTS_W 752
 #define METRO_DOTS_H 109
-#define METRO_EXERCISE_DOTS_W 369
+#define METRO_SPLIT_W 369
+#define METRO_ANALYSIS_X (METRO_DOTS_X + METRO_DOTS_W - METRO_SPLIT_W)
+
+static int MetronomeDotsWidth(void)
+{
+	return metronomeMode == PRACTICE_EXERCISES || metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE ?
+		METRO_SPLIT_W : METRO_DOTS_W;
+}
 
 static const char *const metronomeMeters[] = {"3/4", "4/4", "6/4"};
 /* Each row is one string; preserve the horizontal offsets from the prototype. */
@@ -304,6 +317,11 @@ typedef struct
 	const char *durationSummary;
 	const char *durationLeadSummary;
 	const char *unlimitedSummary;
+	const char *latestAttack;
+	const char *attackTiming[METRONOME_ATTACK_EXTRA + 1];
+	const char *timingCounts[3]; /* On time, missed, extra. */
+	const char *attackIntensity;
+	const char *attackWaiting[2]; /* No signal, waiting for attack. */
 } MetronomeStrings;
 
 static const MetronomeStrings *MetronomeText(void)
@@ -327,7 +345,10 @@ static const MetronomeStrings *MetronomeText(void)
 		"Apply", "Cancel", "OK", "Unlimited", {"bar", "bars"}, {"minute", "minutes"},
 		"Lead-in: %s", "+%u BPM every %s, up to %u BPM", "Starting tempo is already at or above the cap",
 		"Stops after %s of practice.", "Stops after %s of practice. Lead-in is not included.",
-		"No practice time limit."
+		"No practice time limit.",
+		"Latest attack", {[METRONOME_ATTACK_NONE] = "No attack yet", [METRONOME_ATTACK_EARLY] = "Early",
+			[METRONOME_ATTACK_ON_TIME] = "On time", [METRONOME_ATTACK_LATE] = "Late", [METRONOME_ATTACK_EXTRA] = "Extra"},
+		{"On time", "Missed", "Extra"}, "Attack intensity", {"No signal", "Waiting for attack"}
 	};
 	static const MetronomeStrings spanish = {
 		"Lab de práctica", "Laboratorio de práctica", "< ATRAS",
@@ -348,7 +369,10 @@ static const MetronomeStrings *MetronomeText(void)
 		"Aplicar", "Cancelar", "Aceptar", "Sin límite", {"compás", "compases"}, {"minuto", "minutos"},
 		"Cuenta previa: %s", "+%u BPM cada %s, hasta %u BPM", "El tempo inicial ya alcanza o supera el máximo",
 		"Se detiene a los %s de práctica.", "Se detiene a los %s de práctica. La cuenta previa no se incluye.",
-		"Sin límite de tiempo de práctica."
+		"Sin límite de tiempo de práctica.",
+		"Último ataque", {[METRONOME_ATTACK_NONE] = "Sin ataques", [METRONOME_ATTACK_EARLY] = "Adelantado",
+			[METRONOME_ATTACK_ON_TIME] = "A tiempo", [METRONOME_ATTACK_LATE] = "Tarde", [METRONOME_ATTACK_EXTRA] = "Extra"},
+		{"A tiempo", "Omitidos", "Extra"}, "Intensidad de ataques", {"Sin señal", "Esperando ataque"}
 	};
 	uint16_t language;
 	Getlanguagetype(&language);
@@ -654,6 +678,17 @@ static void DrawPracticeMetrics(void)
 	}
 }
 
+static void DrawMetronomeMonitorCard(int width)
+{
+	GUI_SetBkColor(SetUserColor(COLOR_BK));
+	GUI_Clear();
+	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+	GUI_FillRoundedRect(0, 0, width - 1, METRO_DOTS_H - 1, 14);
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawRoundedRect(0, 0, width - 1, METRO_DOTS_H - 1, 14);
+	GUI_SetTextMode(GUI_TM_TRANS);
+}
+
 static void MetronomeDotsCallback(WM_MESSAGE *message)
 {
 	if (message->MsgId != WM_PAINT)
@@ -662,8 +697,9 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 		return;
 	}
 
-	const int width = metronomeMode == PRACTICE_EXERCISES ? METRO_EXERCISE_DOTS_W : METRO_DOTS_W;
+	const int width = MetronomeDotsWidth();
 	const int center = width / 2;
+	const int spacing = width == METRO_SPLIT_W && metronomeDotBeats == 6 ? 31 : 34;
 	const int valid = metronomeLive.position != METRONOME_POSITION_INVALID;
 	const int beat = valid ? metronomeLive.position / metronomeDotSubdivisions : -1;
 	const int sub = valid ? metronomeLive.position % metronomeDotSubdivisions : -1;
@@ -671,17 +707,11 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	char position[112];
 	uint8_t pen = GUI_SetPenSize(1);
 
-	GUI_SetBkColor(SetUserColor(COLOR_BK));
-	GUI_Clear();
-	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
-	GUI_FillRoundedRect(0, 0, width - 1, METRO_DOTS_H - 1, 14);
-	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
-	GUI_DrawRoundedRect(0, 0, width - 1, METRO_DOTS_H - 1, 14);
-	GUI_SetTextMode(GUI_TM_TRANS);
+	DrawMetronomeMonitorCard(width);
 	GUI_SetFont(GUI_FONT_16B_ASCII);
 	for (int i = 0; i < metronomeDotBeats; ++i)
 	{
-		int x = center + (2 * i + 1 - metronomeDotBeats) * 34;
+		int x = center + (2 * i + 1 - metronomeDotBeats) * spacing;
 		int accent = i == 0 && metronomeDotAccent;
 		GUI_COLOR hue = accent ? METRO_AMBER : METRO_TEAL;
 		GUI_RECT number = {x - 14, 14, x + 14, 42};
@@ -762,6 +792,69 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	GUI_SetPenSize(pen);
 }
 
+static int DynamicsShowWaiting(const MetronomeTelemetry *data, uint8_t linkError)
+{
+	return !linkError && data->state == METRONOME_PRACTICE && !data->analysis.count;
+}
+
+static void DrawPickingAnalysis(const MetronomeStrings *s, const MetronomeAnalysisTelemetry *attack)
+{
+	const unsigned int counts[] = {attack->hits, attack->missed, attack->extra};
+	GUI_RECT title = {0, 6, METRO_SPLIT_W - 1, 26};
+	GUI_RECT timing = {0, 27, METRO_SPLIT_W - 1, 55};
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(s->latestAttack, &title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetFont(GUI_FONT_24B_1);
+	GUI_SetColor(attack->timing == METRONOME_ATTACK_ON_TIME ? METRO_TEAL :
+		attack->timing == METRONOME_ATTACK_NONE ? METRO_MUTED : METRO_AMBER);
+	GUI_DispStringInRect(s->attackTiming[attack->timing], &timing, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	for (unsigned int i = 0; i < GUI_COUNTOF(counts); ++i)
+	{
+		GUI_RECT label = {10 + 116 * i, 57, 126 + 116 * i, 77};
+		GUI_RECT count = {label.x0, 77, label.x1, 105};
+		char value[6]; /* uint16_t, plus terminator. */
+		snprintf(value, sizeof(value), "%u", counts[i]);
+		GUI_SetFont(GUI_FONT_16_1);
+		GUI_SetColor(METRO_MUTED);
+		GUI_DispStringInRect(s->timingCounts[i], &label, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		GUI_SetFont(GUI_FONT_20B_1);
+		GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_DispStringInRect(value, &count, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	}
+}
+
+static void MetronomeAnalysisCallback(WM_MESSAGE *message)
+{
+	if (message->MsgId != WM_PAINT)
+	{
+		WM_DefaultProc(message);
+		return;
+	}
+
+	const MetronomeStrings *s = MetronomeText();
+	uint8_t pen = GUI_SetPenSize(1);
+	DrawMetronomeMonitorCard(METRO_SPLIT_W);
+	DrawPickingAnalysis(s, &metronomeLive.analysis);
+	GUI_SetPenSize(pen);
+}
+
+static int MetronomeAnalysisChanged(const MetronomeTelemetry *data, uint8_t linkError)
+{
+	const MetronomeAnalysisTelemetry *a = &data->analysis, *b = &metronomeLive.analysis;
+	if (metronomeProfiles[metronomeMode].analysis == METRONOME_ANALYSIS_PICKING)
+		return a->timing != b->timing || a->hits != b->hits || a->missed != b->missed || a->extra != b->extra;
+
+	int waiting = DynamicsShowWaiting(data, linkError);
+	if (a->count != b->count || waiting != DynamicsShowWaiting(&metronomeLive, metronomeLinkError) ||
+		(waiting && a->signal != b->signal))
+		return 1;
+	for (int i = 0; i < a->count; ++i)
+		if (a->levels[i] != b->levels[i])
+			return 1;
+	return 0;
+}
+
 static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkError)
 {
 	const MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
@@ -772,6 +865,7 @@ static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkErro
 		subdivisions != metronomeDotSubdivisions || profile->accent != metronomeDotAccent ||
 		linkError != metronomeLinkError || data->state != metronomeLive.state ||
 		data->lead_in_bar != metronomeLive.lead_in_bar || data->remaining_seconds != metronomeLive.remaining_seconds;
+	int invalidateAnalysis = hWinMetronomeAnalysis && MetronomeAnalysisChanged(data, linkError);
 	metronomePanelDirty |= data->bpm != metronomeLive.bpm || data->state != metronomeLive.state;
 	metronomeLive = *data;
 	metronomeLinkError = linkError;
@@ -780,6 +874,8 @@ static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkErro
 	metronomeDotAccent = profile->accent;
 	if (invalidate && hWinMetronomeDots)
 		WM_InvalidateWindow(hWinMetronomeDots);
+	if (invalidateAnalysis)
+		WM_InvalidateWindow(hWinMetronomeAnalysis);
 }
 
 static void DrawMetronomeFrame(void)
@@ -923,17 +1019,18 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 
 		if (metronomeMode != PRACTICE_METRONOME && metronomeMode != PRACTICE_SPEED_TRAINER)
 			WM_HideWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_TRAINING));
-		int dotsWidth = METRO_DOTS_W;
 		if (metronomeMode == PRACTICE_EXERCISES)
 		{
-			dotsWidth = METRO_EXERCISE_DOTS_W;
 			WM_HideWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_METER));
 			WM_HideWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_ACCENT));
 			WM_MoveWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_SUBDIVISION), -383, 0);
 		}
 		UpdateMetronomeLive(&metronomeLive, metronomeLinkError);
-		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, dotsWidth, METRO_DOTS_H,
+		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, MetronomeDotsWidth(), METRO_DOTS_H,
 			message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeDotsCallback, 0);
+		if (metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE)
+			hWinMetronomeAnalysis = WM_CreateWindowAsChild(METRO_ANALYSIS_X, METRO_DOTS_Y, METRO_SPLIT_W, METRO_DOTS_H,
+				message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeAnalysisCallback, 0);
 		LocalizeMetronomePanel(message->hWin);
 		RefreshMetronomePanel(message->hWin);
 		break;
@@ -1350,8 +1447,13 @@ static void ServiceMetronomeDialogs(void)
 static MetronomeSettings MetronomeRequest(uint8_t enabled)
 {
 	const MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
-	MetronomeSettings settings = {metronome_pack_config(profile->bpm, profile->subdivision, profile->meter,
-		profile->accent, profile->sound, enabled), profile->training, profile->pattern};
+	MetronomeSettings settings = {
+		.config = metronome_pack_config(profile->bpm, profile->subdivision, profile->meter,
+			profile->accent, profile->sound, enabled),
+		.training = profile->training,
+		.pattern = profile->pattern,
+		.analysis = profile->analysis
+	};
 	return settings;
 }
 
@@ -1362,6 +1464,7 @@ static uint8_t SendMetronomeStop(void)
 {
 	MetronomeSettings settings = MetronomeRequest(0);
 	metronomeRunning = 0;
+	metronomePollMissed = 0;
 	return ADSP_SetMetronome(&settings, 0, NULL) || ADSP_SetMetronome(&settings, 0, NULL);
 }
 
@@ -1381,17 +1484,26 @@ static void ServiceMetronomePanel(void)
 		linkError = !SendMetronomeStop();
 		live = metronome_no_telemetry(0);
 	}
-	else if (toggle || (metronomeRunning && (changed || now - metronomeLastSend >= METRONOME_REFRESH_MS)))
+	else if (toggle || (metronomeRunning && (changed || now - metronomeLastSend >=
+		(metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS))))
 	{
 		/* Count from request start. Poll even under the editor/selector. */
 		metronomeLastSend = now;
 		if (ADSP_SetMetronome(&settings, toggle, &live))
 		{
 			metronomeSent = settings;
+			metronomePollMissed = 0;
 			linkError = 0;
 			metronomeRunning = live.state != METRONOME_COMPLETE && live.state != METRONOME_EXPIRED;
 			if (live.state == METRONOME_EXPIRED)
 				linkError = !SendMetronomeStop();
+		}
+		else if (settings.analysis && !toggle && !changed && !metronomePollMissed)
+		{
+			/* An unchanged renewal is safe to retry. Keep the last coherent
+			 * snapshot; the DSP will report scores/history accumulated since it. */
+			metronomePollMissed = 1;
+			metronomeLastSend = GetSysTime();
 		}
 		else
 		{
@@ -1430,6 +1542,7 @@ static void CloseMetronomePanel(void)
 		GUI_EndDialog(hWinMetronomePanel, 0);
 		hWinMetronomePanel = 0;
 		hWinMetronomeDots = 0;
+		hWinMetronomeAnalysis = 0;
 	}
 }
 
@@ -2607,6 +2720,8 @@ void GlobalWork1ms(void)
 			LocalizeMetronomePanel(hWinMetronomePanel);
 			if (hWinMetronomeDots)
 				WM_InvalidateWindow(hWinMetronomeDots);
+			if (hWinMetronomeAnalysis)
+				WM_InvalidateWindow(hWinMetronomeAnalysis);
 			if (hWinMetronomeTraining)
 				RefreshMetronomeTraining(hWinMetronomeTraining);
 			if (hWinMetronomePicker)

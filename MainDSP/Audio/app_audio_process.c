@@ -480,7 +480,7 @@ __IO int32_t I2S_DMA_rec_buff3a[AUDIO_FRAME_LEN];
 __IO int32_t I2S_DMA_send_buff3b[AUDIO_FRAME_LEN];
 __IO int32_t I2S_DMA_rec_buff3b[AUDIO_FRAME_LEN];
 
-void I2S1_receive_ISR(int i2s_rec_cont)
+void I2S1_receive_ISR(int i2s_rec_cont, uint8_t input_valid)
 {   
     static float old_global_vol = 0.0f;
     __IO int32_t *I2S_DMA_send_buff1 = NULL;
@@ -500,13 +500,6 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     uint32_t primask = DisableGlobalIRQ();
     MetronomeCommand command = metronome_publication;
     EnableGlobalIRQ(primask);
-    metronome_mix(&metronome_engine, &command, audio_send_buff1, AUDIO_HALF_FRAME_LEN,
-                  _param.work_state == WORK_STATE_MUTE || _param.global_vol == 0 ||
-                  _param.output_gradual_step == GRADUAL_STEP_PRE_MUTE ||
-                  _param.output_gradual_step == GRADUAL_STEP_MUTE ||
-                  _param.output_gradual_step == GRADUAL_STEP_POST_MUTE);
-    volume_control_float(audio_send_buff1, &old_global_vol, pow2_5[_param.global_vol]);
-
     if(i2s_rec_cont==0)
     {   
         I2S_DMA_send_buff1 = I2S_DMA_send_buff1a;
@@ -519,6 +512,19 @@ void I2S1_receive_ISR(int i2s_rec_cont)
         I2S_DMA_rec_buff1 = I2S_DMA_rec_buff1b;
         I2S_DMA_send_buff3 = I2S_DMA_send_buff3b;
     }
+
+    const uint8_t click_muted = _param.work_state == WORK_STATE_MUTE || _param.global_vol == 0 ||
+                               _param.output_gradual_step == GRADUAL_STEP_PRE_MUTE ||
+                               _param.output_gradual_step == GRADUAL_STEP_MUTE ||
+                               _param.output_gradual_step == GRADUAL_STEP_POST_MUTE;
+    /* AudioINHandler copies the physical codec RX slot 1 to both entries of
+     * this buffer, before input gain, fades, effects or USB/looper routing. */
+    const uint8_t analyze = command.settings.analysis && input_valid && !click_muted && !audio_ready_flag &&
+                            _param.input_gradual_step == GRADUAL_STEP_NORMAL &&
+                            _param.output_gradual_step == GRADUAL_STEP_NORMAL;
+    metronome_process_block(&metronome_engine, &command, audio_send_buff1,
+                            analyze ? I2S_DMA_rec_buff1 : NULL, AUDIO_HALF_FRAME_LEN, click_muted);
+    volume_control_float(audio_send_buff1, &old_global_vol, pow2_5[_param.global_vol]);
 
     for(int i = 0 ; i < AUDIO_FRAME_LEN ; i++)
     {             
