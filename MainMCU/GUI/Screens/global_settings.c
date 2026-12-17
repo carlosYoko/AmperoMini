@@ -7,6 +7,7 @@
 #include "WM.h"
 #include "dsp_realtime_control.h"
 #include "../../../Components/Metronome/practice_statistics.h"
+#include "../../../Components/Metronome/practice_palm_cue.h"
 
 static uint8_t is_para_slide = 0;
 static GUI_RECT para_rect;
@@ -20,6 +21,7 @@ static WM_HWIN hWinMetronomeAnalysis;
 static WM_HWIN hWinMetronomeTraining;
 static WM_HWIN hWinMetronomePicker;
 static WM_HWIN hWinPracticeDetails;
+static WM_HWIN hWinPracticeCalibration;
 static uint8_t practiceDetailsRequested; /* 1 Info, 2 Statistics. */
 static MetronomeTelemetry metronomeLive = {.position = METRONOME_POSITION_INVALID};
 static uint8_t metronomeDotBeats;
@@ -40,6 +42,18 @@ static uint8_t practiceResetConfirm;
 static uint32_t metronomeLastSend;
 static uint8_t metronomeTrainingRequested;
 static MetronomeTraining metronomeDraft;
+static int8_t pickingOffsetMs; /* RAM only; zero until measured. */
+static uint8_t palmMutedMax, palmOpenMin;
+static uint8_t calibrationRequested, calibrationAction, calibrationPage, calibrationCount, calibrationMutedDraft;
+
+enum
+{
+	CAL_ACTION_NONE, CAL_ACTION_START, CAL_ACTION_STOP, CAL_ACTION_CLEAR
+};
+enum
+{
+	CAL_INTRO, CAL_MUTED_DONE, CAL_ACCEPTED, CAL_RETRY, CAL_LINK_ERROR, CAL_CANCELED
+};
 
 enum
 {
@@ -72,9 +86,9 @@ typedef struct
 	uint8_t analysis;
 } MetronomeProfile;
 
-#define PALM_MUTE_STEPS 4
-static const char palmMutePatterns[][PALM_MUTE_STEPS + 1] = {"X.X.", "XXXX", "X.XX", "XX.X", ".X.X", "O.XX"};
+static const char palmMutePatterns[][METRONOME_PALM_STEPS + 1] = {"X.X.", "XXXX", "X.XX", "XX.X", ".X.X", "O.XX"};
 static uint8_t palmMutePattern; /* MCU-only cue, independent of the DSP click. */
+static uint8_t palmMuteStep = METRONOME_POSITION_INVALID;
 
 static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 	[PRACTICE_METRONOME] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT},
@@ -85,8 +99,8 @@ static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 		.pattern = {.mode = METRONOME_PATTERN_BURSTS, .rest_index = 1}},
 	[PRACTICE_PICKING_COACH] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT,
 		.analysis = METRONOME_ANALYSIS_PICKING, .training.lead_in = 1},
-	[PRACTICE_PALM_MUTE] = {.bpm = 120, .subdivision = PALM_MUTE_STEPS - 1, .meter = 1, .accent = 1,
-		.volume = METRONOME_VOLUME_DEFAULT, .training.lead_in = 1},
+	[PRACTICE_PALM_MUTE] = {.bpm = 120, .subdivision = 3, .meter = 1, .accent = 1,
+		.volume = METRONOME_VOLUME_DEFAULT, .training.lead_in = 1, .analysis = METRONOME_ANALYSIS_PALM},
 	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1, .volume = METRONOME_VOLUME_DEFAULT,
 		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}},
@@ -193,6 +207,9 @@ static uint8_t metronomePickerValue;
 #define ID_PRACTICE_INFO (ID_PRACTICE_STATS + 1)
 #define ID_EXERCISE_OPTION_FIRST (ID_PRACTICE_INFO + 1)
 #define ID_PALM_PATTERN_FIRST (ID_EXERCISE_OPTION_FIRST + (int)GUI_COUNTOF(practiceExercises))
+#define ID_PRACTICE_CALIBRATE (ID_PALM_PATTERN_FIRST + (int)GUI_COUNTOF(palmMutePatterns))
+#define ID_CAL_ACTION (ID_PRACTICE_CALIBRATE + 1)
+#define ID_CAL_CLEAR (ID_CAL_ACTION + 1)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -295,9 +312,15 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 #define METRO_SPLIT_W 369
 #define METRO_ANALYSIS_X (METRO_DOTS_X + METRO_DOTS_W - METRO_SPLIT_W)
 
+static int PracticeHasCalibration(void)
+{
+	return metronomeMode == PRACTICE_PICKING_COACH || metronomeMode == PRACTICE_PALM_MUTE;
+}
+
 static int MetronomeDotsWidth(void)
 {
-	return metronomeMode == PRACTICE_EXERCISES || metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE ?
+	return metronomeMode == PRACTICE_EXERCISES || (metronomeMode != PRACTICE_PALM_MUTE &&
+		metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE) ?
 		METRO_SPLIT_W : METRO_DOTS_W;
 }
 
@@ -422,7 +445,7 @@ static const MetronomeStrings *MetronomeText(void)
 		{"Play and hold one note without bending", "Bend that note toward the target"},
 		{"", "Input unavailable", "No signal", "Pitch not reliable", "Checking stability..."},
 		{"Below target", "In tune with target", "Above target"}, "Base", "Target", "Recapture base",
-		"Statistics", "Open low E (6th string) · 4/4 · Sixteenths", "X muted   O unmuted   . no attack"
+		"Statistics", "Open low E (6th string)", "X muted   O unmuted   . no attack"
 	};
 	static const MetronomeStrings spanish = {
 		"Lab de práctica", "Laboratorio de práctica", "< ATRAS",
@@ -450,7 +473,7 @@ static const MetronomeStrings *MetronomeText(void)
 		{"Toca y mantén una sola nota sin estirar", "Estira esa nota hasta el objetivo"},
 		{"", "Entrada no disponible", "Sin señal", "Afinación no fiable", "Comprobando estabilidad..."},
 		{"Falta", "Dentro de la tolerancia", "Se pasó"}, "Base", "Objetivo", "Recapturar base",
-		"Estadísticas", "Mi grave al aire (6ª cuerda) · 4/4 · Semicorcheas", "X apagada   O sin apagar   . sin ataque"
+		"Estadísticas", "Mi grave al aire (6ª cuerda)", "X apagada   O sin apagar   . sin ataque"
 	};
 	return PracticeSpanish() ? &spanish : &english;
 }
@@ -484,6 +507,14 @@ static const GUI_WIDGET_CREATE_INFO practiceInfoWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
 };
 
+static const GUI_WIDGET_CREATE_INFO practiceCalibrationWidgets[] =
+{
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_CAL_ACTION, 24, 414, 368, 54, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_CAL_CLEAR, 408, 414, 368, 54, 0, 0, 0},
+};
+
 #define PRACTICE_FOOTER \
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 160, 52, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "", ID_PRACTICE_TIMER, 194, 417, 208, 52, 0, 0, 0}, \
@@ -500,7 +531,8 @@ static const GUI_WIDGET_CREATE_INFO practiceInfoWidgets[] =
 	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 272, 82, 155, 62, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 572, 83, 97, 60, 0, 0, 0}, \
 	{BUTTON_CreateIndirect, "+5", ID_BUTTON_METRONOME_PLUS5, 679, 83, 97, 60, 0, 0, 0}, \
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 552, 10, 162, 48, 0, 0, 0}
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 552, 10, 162, 48, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_CALIBRATE, 425, 10, 117, 48, 0, 0, 0}
 
 static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 {
@@ -516,12 +548,16 @@ static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 static const GUI_WIDGET_CREATE_INFO palmMutePanelWidgets[] =
 {
 	PRACTICE_TEMPO_HEADER,
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 0,  24, 279, 242, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 1, 279, 279, 242, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 2, 534, 279, 242, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 3,  24, 347, 242, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 4, 279, 347, 242, 58, 0, 0, 0},
-	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 5, 534, 347, 242, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_METER,        24, 279, 116, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SUBDIVISION, 150, 279, 215, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND,       375, 279, 144, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT,      529, 279, 247, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 0,  24, 347, 117, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 1, 151, 347, 117, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 2, 278, 347, 117, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 3, 405, 347, 117, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 4, 532, 347, 117, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_PALM_PATTERN_FIRST + 5, 659, 347, 117, 58, 0, 0, 0},
 	PRACTICE_FOOTER,
 };
 
@@ -661,7 +697,7 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 	int tile = id >= ID_PRACTICE_TILE_FIRST && id < ID_PRACTICE_TILE_FIRST + PRACTICE_TILE_COUNT;
 	int unavailable = tile && !PracticeTileAvailable(id - ID_PRACTICE_TILE_FIRST);
 	int transport = id == ID_BUTTON_METRONOME_TOGGLE;
-	int primary = transport || id == ID_METRO_TRAINING_APPLY || id == ID_METRO_NUMBER_ACCEPT;
+	int primary = transport || id == ID_METRO_TRAINING_APPLY || id == ID_METRO_NUMBER_ACCEPT || id == ID_CAL_ACTION;
 	int exerciseChoice = id >= ID_EXERCISE_OPTION_FIRST && id < ID_EXERCISE_OPTION_FIRST + (int)GUI_COUNTOF(practiceExercises);
 	int choice = exerciseChoice || (id >= ID_METRO_OPTION_FIRST && id < ID_METRO_PICKER_CANCEL);
 	int selected = choice ? (id - MetronomeOptionId(0) ==
@@ -942,11 +978,7 @@ static void PalmMuteMonitorCallback(WM_MESSAGE *message)
 	}
 
 	const MetronomeStrings *s = MetronomeText();
-	const int playing = !metronomeLinkError && metronomeLive.state == METRONOME_PRACTICE &&
-		metronomeLive.position != METRONOME_POSITION_INVALID;
-	/* Position is the DSP's pulse within the 4/4 bar. The exercise repeats
-	 * each beat and never advances from the count-in or a local clock. */
-	const int cursor = playing ? metronomeLive.position % PALM_MUTE_STEPS : -1;
+	const int valid = !metronomeLinkError && metronomeLive.position != METRONOME_POSITION_INVALID;
 	const char *status = s->status[metronomeLive.state];
 	GUI_COLOR statusColor = METRO_MUTED;
 	char label[112];
@@ -962,28 +994,42 @@ static void PalmMuteMonitorCallback(WM_MESSAGE *message)
 		status = label;
 		statusColor = METRO_AMBER;
 	}
-	else if (playing)
+	else if (palmMuteStep != METRONOME_POSITION_INVALID)
 	{
-		snprintf(label, sizeof(label), s->position, (unsigned int)metronomeLive.position / PALM_MUTE_STEPS + 1u,
-			4u, (unsigned int)cursor + 1u, (unsigned int)PALM_MUTE_STEPS);
-		status = label;
-		statusColor = METRO_TEAL;
+		const int spanish = PracticeSpanish();
+		const char *const classes[] = {spanish ? "Sin ataques" : "No attack yet",
+			spanish ? "Sin clasificar" : "Unclassified", spanish ? "Último: apagada" : "Latest: Muted",
+			spanish ? "Último: sin apagar" : "Latest: Open"};
+		status = palmOpenMin ? classes[metronomeLive.palm] : (spanish ? "Calibra para identificar" : "Calibrate to classify");
+		if (metronomeLive.palm >= METRONOME_PALM_MUTED)
+			statusColor = METRO_TEAL;
 	}
 
-	GUI_RECT setup = {8, 3, 743, 31}, legend = {16, 79, 360, 105}, state = {361, 79, 735, 105};
+	GUI_RECT setup = {16, 3, 360, 31}, position = {361, 3, 735, 31};
+	GUI_RECT legend = {16, 79, 360, 105}, state = {361, 79, 735, 105};
 	DrawMetronomeMonitorCard(METRO_DOTS_W);
 	GUI_SetFont(GUI_FONT_20_1);
 	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
-	GUI_DispStringInRect(s->palmSetup, &setup, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_DispStringInRect(s->palmSetup, &setup, GUI_TA_LEFT | GUI_TA_VCENTER);
+	if (valid)
+	{
+		char beat[80];
+		snprintf(beat, sizeof(beat), s->position, metronomeLive.position / (unsigned int)metronomeDotSubdivisions + 1u,
+			(unsigned int)metronomeDotBeats, metronomeLive.position % (unsigned int)metronomeDotSubdivisions + 1u,
+			(unsigned int)metronomeDotSubdivisions);
+		GUI_SetFont(GUI_FONT_16_1);
+		GUI_SetColor(metronomeLive.position == 0 && metronomeDotAccent ? METRO_AMBER : METRO_MUTED);
+		GUI_DispStringInRect(beat, &position, GUI_TA_RIGHT | GUI_TA_VCENTER);
+	}
 	GUI_SetFont(GUI_FONT_32B_1);
-	for (int i = 0; i < PALM_MUTE_STEPS; ++i)
+	for (unsigned int i = 0; i < METRONOME_PALM_STEPS; ++i)
 	{
 		const int x = 181 + 100 * i;
 		GUI_RECT cell = {x, 34, x + 89, 77};
 		char symbol[] = {palmMutePatterns[palmMutePattern][i], 0};
-		GUI_SetColor(i == cursor ? METRO_TEAL : SetUserColor(COLOR_BTN2_UNPRESSED));
+		GUI_SetColor(i == palmMuteStep ? METRO_TEAL : SetUserColor(COLOR_BTN2_UNPRESSED));
 		GUI_FillRoundedRect(cell.x0, cell.y0, cell.x1, cell.y1, 8);
-		GUI_SetColor(i == cursor ? METRO_INK : SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_SetColor(i == palmMuteStep ? METRO_INK : SetUserColor(COLOR_TEXT_LIGHT));
 		GUI_DispStringInRect(symbol, &cell, GUI_TA_HCENTER | GUI_TA_VCENTER);
 	}
 	GUI_SetFont(GUI_FONT_16_1);
@@ -1110,7 +1156,10 @@ static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkErro
 	const MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
 	uint8_t beats = metronome_beats(profile->meter);
 	uint8_t subdivisions = profile->subdivision + 1u;
+	uint8_t palmStep = metronomeMode == PRACTICE_PALM_MUTE && !linkError ?
+		metronome_palm_step(&metronomeSent, data) : METRONOME_POSITION_INVALID;
 	int invalidate = data->position != metronomeLive.position || data->cycle_step != metronomeLive.cycle_step ||
+		data->palm != metronomeLive.palm || palmStep != palmMuteStep ||
 		beats != metronomeDotBeats ||
 		subdivisions != metronomeDotSubdivisions || profile->accent != metronomeDotAccent ||
 		linkError != metronomeLinkError || data->state != metronomeLive.state ||
@@ -1124,6 +1173,7 @@ static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkErro
 	metronomeDotBeats = beats;
 	metronomeDotSubdivisions = subdivisions;
 	metronomeDotAccent = profile->accent;
+	palmMuteStep = palmStep;
 	if (invalidate && hWinMetronomeDots)
 		WM_InvalidateWindow(hWinMetronomeDots);
 	if (invalidateAnalysis)
@@ -1337,8 +1387,9 @@ static void PracticeInfoCallback(WM_MESSAGE *message)
 		"Keep a steady beat at a tempo and subdivision of your choice.",
 		"Build speed by increasing the tempo in controlled steps.",
 		"Alternate fast bursts and rests to practise speed without staying tense.",
-		"Play one pick attack per pulse to practise timing.",
-		"On the open sixth string, use the edge of your picking hand near the bridge for X, lift it for O, and skip the attack on a dot.",
+		"Play one pick attack per pulse. Use Calibrate to measure a timing offset for scoring.",
+		"On the open sixth string, use the edge of your picking hand near the bridge for X, lift it for O, and skip the attack on a dot. "
+		"Use Calibrate to identify the latest clear attack.",
 		"Use alternating downstrokes and upstrokes, one note per pulse in the tab.",
 		"Keep the beat during silent bars and check it when the click returns.",
 		"Bend one note toward the chosen pitch interval.",
@@ -1348,8 +1399,9 @@ static void PracticeInfoCallback(WM_MESSAGE *message)
 		"Mantén un pulso constante al tempo y subdivisión que elijas.",
 		"Gana velocidad aumentando el tempo en pasos controlados.",
 		"Alterna ráfagas rápidas y descansos para practicar velocidad sin tensión.",
-		"Toca un ataque de púa por pulso para practicar la precisión rítmica.",
-		"En la sexta cuerda al aire, apoya el canto de la mano de la púa junto al puente para X, levántala para O y no ataques en el punto.",
+		"Toca un ataque de púa por pulso. Usa Calibrar para medir el desfase de la puntuación.",
+		"En la sexta cuerda al aire, apoya el canto de la mano de la púa junto al puente para X, levántala para O y no ataques en el punto. "
+		"Usa Calibrar para identificar el último ataque claro.",
 		"Sigue la tablatura alternando púa abajo y arriba, una nota por pulso.",
 		"Mantén el pulso en los compases mudos y compruébalo cuando vuelva el clic.",
 		"Estira la cuerda hasta alcanzar el intervalo elegido.",
@@ -1497,6 +1549,8 @@ static void LocalizeMetronomePanel(WM_HWIN window)
 	}
 	else if (!PracticeHasCountIn())
 		BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TRAINING), s->training);
+	if (PracticeHasCalibration())
+		BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_CALIBRATE), PracticeSpanish() ? "Calibrar" : "Calibrate");
 	metronomePanelDirty = 1;
 }
 
@@ -1533,9 +1587,8 @@ static void RefreshMetronomePanel(WM_HWIN window)
 		snprintf(bpm, sizeof(bpm), "%u", (unsigned int)(metronomeLive.bpm ?
 			metronomeLive.bpm : metronomeProfiles[metronomeMode].bpm));
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_BPM), bpm);
-	if (metronomeMode != PRACTICE_PALM_MUTE)
-		for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
-			WM_InvalidateWindow(WM_GetDialogItem(window, id));
+	for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
+		WM_InvalidateWindow(WM_GetDialogItem(window, id));
 	WM_InvalidateWindow(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE));
 	metronomePanelDirty = 0;
 }
@@ -1667,11 +1720,18 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 				BUTTON_SetText(button, palmMutePatterns[i]);
 			}
 		}
-		else
-			for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
-				BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
+		for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_ACCENT; ++id)
+			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
 
 		InitPracticeFooter(message->hWin);
+		WM_HWIN calibrate = WM_GetDialogItem(message->hWin, ID_PRACTICE_CALIBRATE);
+		if (PracticeHasCalibration())
+		{
+			BUTTON_SetSkin(calibrate, DrawMetronomeButton);
+			WM_SetSize(WM_GetDialogItem(message->hWin, ID_TEXT_METRONOME_TITLE), 249, 46);
+		}
+		else
+			WM_HideWindow(calibrate);
 		if (metronomeMode != PRACTICE_SPEED_TRAINER && !PracticeHasCountIn())
 			WM_HideWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_TRAINING));
 		if (metronomeMode == PRACTICE_EXERCISES)
@@ -1684,7 +1744,7 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, MetronomeDotsWidth(), METRO_DOTS_H,
 			message->hWin, WM_CF_SHOW | WM_CF_DISABLED,
 			metronomeMode == PRACTICE_PALM_MUTE ? PalmMuteMonitorCallback : MetronomeDotsCallback, 0);
-		if (metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE)
+		if (metronomeMode != PRACTICE_PALM_MUTE && metronomeProfiles[metronomeMode].analysis != METRONOME_ANALYSIS_NONE)
 			hWinMetronomeAnalysis = WM_CreateWindowAsChild(METRO_ANALYSIS_X, METRO_DOTS_Y, METRO_SPLIT_W, METRO_DOTS_H,
 				message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeAnalysisCallback, 0);
 		LocalizeMetronomePanel(message->hWin);
@@ -1735,6 +1795,10 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		case ID_BUTTON_METRONOME_PLUS5:
 			AdjustMetronomeBpm(5);
 			break;
+		case ID_PRACTICE_CALIBRATE:
+			if (PracticeHasCalibration())
+				calibrationRequested = 1;
+			return;
 		case ID_BUTTON_METRONOME_TRAINING:
 			if (PracticeHasCountIn())
 				metronomePickerRequested = METRO_PICK_LEAD;
@@ -2147,7 +2211,10 @@ static MetronomeSettings MetronomeRequest(uint8_t enabled)
 		.pattern = profile->pattern,
 		.analysis = profile->analysis,
 		.take_id = practiceTakeId,
-		.volume = profile->volume
+		.volume = profile->volume,
+		.picking_offset_ms = metronomeMode == PRACTICE_PICKING_COACH ? pickingOffsetMs : 0,
+		.palm_muted_max = metronomeMode == PRACTICE_PALM_MUTE ? palmMutedMax : 0,
+		.palm_open_min = metronomeMode == PRACTICE_PALM_MUTE ? palmOpenMin : 0
 	};
 	return settings;
 }
@@ -2163,9 +2230,12 @@ static uint8_t SendMetronomeStop(MetronomeTelemetry *live)
 	metronomeRunning = 0;
 	metronomePollMissed = 0;
 	uint8_t ok = ADSP_SetMetronome(&settings, 0, &reply) || ADSP_SetMetronome(&settings, 0, &reply);
-	if (ok)
-		practice_stats_receive(&practiceStatistics[metronomeMode], settings.take_id, &reply, bendTarget);
-	practice_stats_abandon(&practiceStatistics[metronomeMode]); /* Only flags partial if still open. */
+	if (!settings.calibration)
+	{
+		if (ok)
+			practice_stats_receive(&practiceStatistics[metronomeMode], settings.take_id, &reply, bendTarget);
+		practice_stats_abandon(&practiceStatistics[metronomeMode]); /* Only flags partial if still open. */
+	}
 	if (live)
 	{
 		*live = metronome_no_telemetry(0);
@@ -2186,13 +2256,15 @@ static void ExchangeMetronomeRun(MetronomeSettings settings, uint32_t now, uint8
 		/* Record the attempted command before SPI: a lost Start reply does
 		 * not mean that the DSP failed to start. Stop must address this ID. */
 		metronomeSent = settings;
-		practice_stats_begin(&practiceStatistics[metronomeMode], settings.take_id, settings.analysis);
+		if (!settings.calibration)
+			practice_stats_begin(&practiceStatistics[metronomeMode], settings.take_id, settings.analysis);
 	}
 	metronomeLastSend = now;
 	if (ADSP_SetMetronome(&settings, start, live))
 	{
 		metronomeSent = settings;
-		practice_stats_receive(&practiceStatistics[metronomeMode], settings.take_id, live, bendTarget);
+		if (!settings.calibration)
+			practice_stats_receive(&practiceStatistics[metronomeMode], settings.take_id, live, bendTarget);
 		metronomePollMissed = 0;
 		*linkError = 0;
 		metronomeRunning = live->state != METRONOME_COMPLETE && live->state != METRONOME_EXPIRED;
@@ -2201,9 +2273,9 @@ static void ExchangeMetronomeRun(MetronomeSettings settings, uint32_t now, uint8
 	}
 	else if (settings.analysis && !start && !metronomePollMissed)
 	{
-		/* Attack history can survive a missed poll. A live pitch cannot
-		 * be shown as current after a failed exchange. */
-		if (settings.analysis == METRONOME_ANALYSIS_BENDS)
+		/* Hide live pitch, articulation and calibration progress on link loss. */
+		if (settings.analysis == METRONOME_ANALYSIS_BENDS || settings.analysis == METRONOME_ANALYSIS_PALM ||
+			settings.calibration)
 			*live = metronome_no_telemetry(settings.config);
 		metronomePollMissed = 1;
 		metronomeLastSend = GetSysTime();
@@ -2213,6 +2285,258 @@ static void ExchangeMetronomeRun(MetronomeSettings settings, uint32_t now, uint8
 		SendMetronomeStop(live);
 		*linkError = 1;
 	}
+}
+
+static void RefreshPracticeCalibration(WM_HWIN window)
+{
+	const int es = PracticeSpanish();
+	const int palm = metronomeMode == PRACTICE_PALM_MUTE;
+	const int open = calibrationPage == CAL_MUTED_DONE;
+	const char *action = metronomeRunning ? MetronomeText()->transport[1] :
+		palm ? (open ? (es ? "Medir sin apagar" : "Capture open") : (es ? "Medir apagada" : "Capture muted")) :
+		(es ? "Medir desfase" : "Measure offset");
+	BUTTON_SetText(WM_GetDialogItem(window, ID_CAL_ACTION), action);
+	WM_HWIN clear = WM_GetDialogItem(window, ID_CAL_CLEAR);
+	BUTTON_SetText(clear, es ? "Borrar calibración" : "Clear calibration");
+	if (metronomeRunning)
+		WM_HideWindow(clear);
+	else
+		WM_ShowWindow(clear);
+	WM_InvalidateWindow(window);
+}
+
+static void DrawCalibrationLine(const char *text, int y)
+{
+	GUI_RECT row = {26, y, 773, y + 34};
+	GUI_DispStringInRect(text, &row, GUI_TA_HCENTER | GUI_TA_VCENTER);
+}
+
+static void PracticeCalibrationCallback(WM_MESSAGE *message)
+{
+	const int es = PracticeSpanish();
+	const int palm = metronomeMode == PRACTICE_PALM_MUTE;
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), DrawMetronomeButton);
+		BUTTON_SetText(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), MetronomeText()->back);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_CAL_ACTION), DrawMetronomeButton);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_CAL_CLEAR), DrawMetronomeButton);
+		RefreshPracticeCalibration(message->hWin);
+		break;
+	case WM_PAINT:
+	{
+		const int open = calibrationPage == CAL_MUTED_DONE;
+		char label[100];
+		DrawMetronomeFrame();
+		GUI_SetFont(&GUI_Fontmp100ENCNRegular34);
+		GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+		DrawCalibrationLine(palm ? (es ? "Calibrar Palm Mute" : "Palm Mute calibration") :
+			(es ? "Calibrar desfase" : "Timing calibration"), 17);
+		GUI_SetFont(GUI_FONT_20_1);
+		if (palm)
+		{
+			DrawCalibrationLine(es ? "Usa solo el Mi grave al aire (6ª cuerda)." : "Use only the low E string, unfretted.", 103);
+			DrawCalibrationLine(open ? (es ? "Sin la palma: toca tres notas y deja que suenen." :
+				"Lift your palm: play three notes and let them ring.") :
+				(es ? "Apoya la palma junto al puente y toca tres notas." : "Rest your palm by the bridge and play three muted notes."), 143);
+			DrawCalibrationLine(es ? "Deja al menos medio segundo entre notas. Toca solo esa cuerda." :
+				"Leave at least half a second between notes. Mute the other strings.", 183);
+			DrawCalibrationLine(palmOpenMin ? (es ? "Referencia guardada en esta sesión" : "Reference saved for this session") :
+				(es ? "Sin referencia guardada" : "No reference saved"), 301);
+		}
+		else
+		{
+			snprintf(label, sizeof(label), es ? "Escucha el clic fijo a %u BPM y luego toca con él." :
+				"Listen to the fixed %u BPM click, then play along.", METRONOME_PICK_CAL_BPM);
+			DrawCalibrationLine(label, 103);
+			DrawCalibrationLine(es ? "Toca una nota por clic (negras), a un volumen cómodo." :
+				"Play one single note per click (quarter notes) at a comfortable level.", 143);
+			DrawCalibrationLine(es ? "El desfase combina el sistema y tu forma de tocar." :
+				"The offset reflects both the system and your timing.", 183);
+			snprintf(label, sizeof(label), es ? "Desfase aplicado a la puntuación: %+d ms" :
+				"Offset applied to scoring: %+d ms", (int)pickingOffsetMs);
+			DrawCalibrationLine(label, 301);
+		}
+		GUI_SetColor(METRO_MUTED);
+		DrawCalibrationLine(es ? "Sin registro de resultados ni tiempo de práctica." : "No scoring or practice time is recorded.", 353);
+
+		const char *status = "";
+		GUI_SetFont(GUI_FONT_24B_1);
+		GUI_SetColor(METRO_TEAL);
+		if (metronomeRunning)
+		{
+			if (metronomePollMissed)
+				status = MetronomeText()->status[METRONOME_PENDING];
+			else
+			{
+				snprintf(label, sizeof(label), es ? "Midiendo: %u/%u" : "Collecting: %u/%u", (unsigned int)calibrationCount,
+					palm ? METRONOME_PALM_CAL_SAMPLES : METRONOME_PICK_CAL_SAMPLES);
+				status = label;
+			}
+		}
+		else if (calibrationPage == CAL_ACCEPTED)
+			status = es ? "Calibración aplicada" : "Calibration applied";
+		else if (calibrationPage == CAL_MUTED_DONE)
+			status = es ? "Apagadas listas. Ahora toca sin apagar." : "Muted notes captured. Next, play open notes.";
+		else if (calibrationPage == CAL_CANCELED)
+			status = es ? "Medición cancelada" : "Measurement canceled";
+		else if (calibrationPage == CAL_RETRY || calibrationPage == CAL_LINK_ERROR)
+		{
+			GUI_SetColor(METRO_AMBER);
+			status = calibrationPage == CAL_LINK_ERROR ? MetronomeText()->linkError : palm ?
+				(es ? "Sin contraste fiable. Repite la medición." : "No reliable contrast. Try again.") :
+				(es ? "Pocas notas o desfase irregular. Reintenta." : "Too few notes or inconsistent timing. Try again.");
+		}
+		DrawCalibrationLine(status, 237);
+		break;
+	}
+	case WM_NOTIFY_PARENT:
+		if (message->Data.v == WM_NOTIFICATION_RELEASED)
+		{
+			const int id = WM_GetId(message->hWinSrc);
+			if (id == ID_BUTTON_METRONOME_BACK)
+				calibrationRequested = 0;
+			else if (id == ID_CAL_ACTION)
+				calibrationAction = metronomeRunning ? CAL_ACTION_STOP : CAL_ACTION_START;
+			else if (id == ID_CAL_CLEAR && !metronomeRunning)
+				calibrationAction = CAL_ACTION_CLEAR;
+		}
+		break;
+	default:
+		WM_DefaultProc(message);
+		break;
+	}
+}
+
+static MetronomeSettings CalibrationRequest(void)
+{
+	MetronomeSettings settings = MetronomeRequest(1);
+	settings.training = (MetronomeTraining){0};
+	settings.picking_offset_ms = 0;
+	settings.palm_muted_max = settings.palm_open_min = 0;
+	if (metronomeMode == PRACTICE_PALM_MUTE)
+		settings.calibration = calibrationPage == CAL_MUTED_DONE ? METRONOME_CAL_PALM_OPEN : METRONOME_CAL_PALM_MUTED;
+	else
+	{
+		const MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
+		settings.calibration = METRONOME_CAL_PICKING;
+		settings.config = metronome_pack_config(METRONOME_PICK_CAL_BPM, 0, profile->meter,
+			profile->accent, profile->sound, 1);
+	}
+	return settings;
+}
+
+static void ClosePracticeCalibration(void)
+{
+	if (metronomeRunning && metronomeSent.calibration)
+		metronomeLinkError = !SendMetronomeStop(NULL);
+	if (hWinPracticeCalibration)
+		GUI_EndDialog(hWinPracticeCalibration, 0);
+	hWinPracticeCalibration = 0;
+	calibrationRequested = calibrationAction = calibrationPage = calibrationCount = calibrationMutedDraft = 0;
+}
+
+/* Returns whether the guide owns the panel for this iteration. No widget
+ * callback performs SPI, and no calibration take is passed to statistics. */
+static int ServicePracticeCalibration(void)
+{
+	if (!calibrationRequested)
+	{
+		if (hWinPracticeCalibration)
+		{
+			ClosePracticeCalibration();
+			if (hWinMetronomeDots)
+				WM_InvalidateWindow(hWinMetronomeDots);
+		}
+		return 0;
+	}
+	if (!hWinPracticeCalibration)
+	{
+		calibrationPage = CAL_INTRO;
+		if (metronomeRunning || metronomeLive.state == METRONOME_COMPLETE)
+		{
+			const uint8_t error = !SendMetronomeStop(NULL);
+			calibrationPage = error ? CAL_LINK_ERROR : CAL_INTRO;
+			MetronomeTelemetry stopped = metronome_no_telemetry(0);
+			UpdateMetronomeLive(&stopped, error);
+			RefreshMetronomePanel(hWinMetronomePanel);
+		}
+		hWinPracticeCalibration = GUI_CreateDialogBox(practiceCalibrationWidgets, GUI_COUNTOF(practiceCalibrationWidgets),
+			PracticeCalibrationCallback, hWinMetronomePanel, 0, 0);
+		if (!hWinPracticeCalibration)
+			calibrationRequested = 0;
+		return 1;
+	}
+
+	const uint8_t action = calibrationAction;
+	const uint8_t previousCount = calibrationCount, previousMissed = metronomePollMissed;
+	const uint8_t previousPage = calibrationPage, wasRunning = metronomeRunning;
+	const uint32_t now = GetSysTime();
+	calibrationAction = CAL_ACTION_NONE;
+	if (action == CAL_ACTION_CLEAR && !metronomeRunning)
+	{
+		if (metronomeMode == PRACTICE_PICKING_COACH)
+			pickingOffsetMs = 0;
+		else
+			palmMutedMax = palmOpenMin = 0;
+		calibrationPage = CAL_INTRO;
+		calibrationMutedDraft = 0;
+	}
+	else if (action == CAL_ACTION_STOP && metronomeRunning)
+	{
+		calibrationPage = SendMetronomeStop(NULL) ? CAL_CANCELED : CAL_LINK_ERROR;
+		calibrationCount = calibrationMutedDraft = 0;
+	}
+	else if ((action == CAL_ACTION_START && !metronomeRunning) || (metronomeRunning &&
+		now - metronomeLastSend >= (metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS)))
+	{
+		const uint8_t start = !metronomeRunning;
+		MetronomeSettings settings = start ? CalibrationRequest() : metronomeSent;
+		if (start && settings.calibration != METRONOME_CAL_PALM_OPEN)
+			calibrationPage = CAL_INTRO;
+		MetronomeTelemetry live = metronome_no_telemetry(settings.config);
+		uint8_t error = 0;
+		ExchangeMetronomeRun(settings, now, start, &live, &error);
+		calibrationCount = live.calibration.count;
+		if (!metronomeRunning)
+		{
+			calibrationPage = CAL_LINK_ERROR;
+			calibrationMutedDraft = 0;
+		}
+		else if (live.calibration.state == METRONOME_CAL_READY || live.calibration.state == METRONOME_CAL_REJECTED)
+		{
+			MetronomeTelemetry stopped;
+			if (!SendMetronomeStop(&stopped) || stopped.state == METRONOME_EXPIRED)
+				calibrationPage = CAL_LINK_ERROR;
+			else if (live.calibration.state == METRONOME_CAL_REJECTED)
+				calibrationPage = CAL_RETRY;
+			else if (settings.calibration == METRONOME_CAL_PICKING)
+			{
+				pickingOffsetMs = (int8_t)live.calibration.value;
+				calibrationPage = CAL_ACCEPTED;
+			}
+			else if (settings.calibration == METRONOME_CAL_PALM_MUTED)
+			{
+				calibrationMutedDraft = (uint8_t)live.calibration.value;
+				calibrationPage = CAL_MUTED_DONE;
+			}
+			else if (metronome_valid_palm_reference(calibrationMutedDraft, (uint8_t)live.calibration.value))
+			{
+				palmMutedMax = calibrationMutedDraft;
+				palmOpenMin = (uint8_t)live.calibration.value;
+				calibrationPage = CAL_ACCEPTED;
+			}
+			else
+				calibrationPage = CAL_RETRY;
+			if (calibrationPage != CAL_MUTED_DONE)
+				calibrationMutedDraft = 0;
+		}
+	}
+	if (action || calibrationCount != previousCount || metronomePollMissed != previousMissed ||
+		calibrationPage != previousPage || metronomeRunning != wasRunning)
+		RefreshPracticeCalibration(hWinPracticeCalibration);
+	return 1;
 }
 
 static void ServiceMetronomePanel(void)
@@ -2258,6 +2582,7 @@ static void ServiceMetronomePanel(void)
 
 static void CloseMetronomePanel(void)
 {
+	ClosePracticeCalibration();
 	metronomePanelRequested = 0;
 	metronomeToggleRequested = bendRecaptureRequested = 0;
 	metronomeTrainingRequested = 0;
@@ -2326,7 +2651,7 @@ static void ServicePracticeLab(void)
 		if (!hWinMetronomePanel)
 			metronomePanelRequested = 0;
 	}
-	else
+	else if (!ServicePracticeCalibration())
 	{
 		ServiceMetronomePanel();
 		ServicePracticeDetails();

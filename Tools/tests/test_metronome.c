@@ -1,10 +1,12 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../../MainDSP/Audio/metronome_engine.h"
 #include "../../Components/Metronome/practice_statistics.h"
+#include "../../Components/Metronome/practice_palm_cue.h"
 
 #define FRAMES 64u
 #define LEASE_FRAMES 44100u
@@ -279,8 +281,8 @@ static void test_lease_expiry(void)
 
 static void test_training_wire(void)
 {
-    MetronomeSettings settings = {metronome_pack_config(80, 1, 1, 1, 1, 1),
-                                  {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}, {0}, 0, 0, 0};
+    MetronomeSettings settings = {.config = metronome_pack_config(80, 1, 1, 1, 1, 1),
+                                  .training = {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}};
     MetronomeSettings decoded;
     MetronomeTelemetry data = {.remaining_seconds = 3600, .position = 7, .state = METRONOME_LEAD_IN,
                                .bpm = 80, .lead_in_bar = 4, .take.state = METRONOME_TAKE_ACTIVE};
@@ -291,9 +293,9 @@ static void test_training_wire(void)
     volatile uint8_t reply[METRONOME_REPLY_BYTES];
     /* The payload byte layout is fixed and independent of C struct padding. */
     const uint8_t request_bytes[METRONOME_REQUEST_BYTES] =
-        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 7, 0, 0, 0, 0};
+        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 8, [28] = 64};
     const uint8_t reply_bytes[METRONOME_REPLY_BYTES] =
-        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 7, [47] = 2, [48] = 1};
+        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 8, [47] = 2, [48] = 1, [67] = 64};
     metronome_encode_request(request, &settings, 1, 0x12b5);
     for (unsigned int i = 0; i < sizeof(request); ++i)
         assert(request[i] == request_bytes[i]);
@@ -380,7 +382,7 @@ static void test_measure_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 1, 0, 1, 0, 1),
-                                  {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}, {0}, 0, 0, 0};
+                                  .training = {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t bar = 3u * METRONOME_MINUTE_SAMPLES / 120u;
     MetronomeTelemetry live = play_muted(&engine, &command, 1);
@@ -413,7 +415,7 @@ static void test_minute_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(137, 0, 1, 0, 2, 1),
-                                  {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}, {0}, 0, 0, 0};
+                                  .training = {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     /* The one-minute threshold falls between downbeats at beats 136 and 140. */
     const uint32_t first = expected_onset(140, 137);
@@ -435,7 +437,7 @@ static void test_duration_and_training_expiry(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 0, 1, 1, 0, 1),
-                                  {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}, {0}, 0, 0, 0};
+                                  .training = {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t lead = 8u * METRONOME_SAMPLE_RATE;
     int32_t out[FRAMES * 2u] = {0};
@@ -492,7 +494,8 @@ static void test_pattern_samples(MetronomePattern pattern, uint8_t meter, uint8_
     const unsigned int final_pulse = 2u * (on + off) * unit;
     const uint32_t last_frame = expected_onset(final_pulse, speed) + TICK_FRAMES;
     MetronomeEngine engine = {0};
-    MetronomeSettings settings = {metronome_pack_config(bpm, subdivision, meter, 1, 0, 1), {0}, pattern, 0, 0, 0};
+    MetronomeSettings settings = {.config = metronome_pack_config(bpm, subdivision, meter, 1, 0, 1),
+                                  .pattern = pattern};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     uint32_t pulse = 0, onset = 0, next = expected_onset(1, speed);
     unsigned int step = 0;
@@ -530,7 +533,7 @@ static void test_pattern_transport_and_wire(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {
-        metronome_pack_config(250, 3, 1, 1, 0, 1), {0}, {METRONOME_PATTERN_BURSTS, 0, 3}, 0, 0, 0
+        .config = metronome_pack_config(250, 3, 1, 1, 0, 1), .pattern = {METRONOME_PATTERN_BURSTS, 0, 3}
     };
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     /* Master mute still advances the clock into the first rest pulse. */
@@ -983,7 +986,7 @@ static void test_bend_wire(void)
     request[16] = 3;
     assert(!metronome_decode_request(request, &decoded, &restart, &token));
     request[16] = METRONOME_WIRE_VERSION;
-    request[20] = METRONOME_ANALYSIS_BENDS + 1;
+    request[20] = METRONOME_ANALYSIS_PALM + 1;
     assert(!metronome_decode_request(request, &decoded, &restart, &token));
 
     double phase = 0;
@@ -1393,11 +1396,11 @@ static void test_attack_count_in(void)
     }
 }
 
-static void test_palm_mute_clock(void)
+static void test_palm_mute_clock(uint8_t bpm, uint8_t subdivision, uint8_t meter, uint8_t beats,
+                                 uint8_t accent, uint8_t sound, uint8_t lead, uint8_t practice_bars)
 {
-    /* The exercise is visual only: v7 already supports a plain count-in. */
-    const MetronomeSettings settings = {.config = metronome_pack_config(120, 3, 1, 1, 0, 1),
-        .training.lead_in = 1, .take_id = 1, .volume = METRONOME_VOLUME_DEFAULT};
+    const MetronomeSettings settings = {.config = metronome_pack_config(bpm, subdivision, meter, accent, sound, 1),
+        .analysis = METRONOME_ANALYSIS_PALM, .training.lead_in = lead, .take_id = 1, .volume = METRONOME_VOLUME_DEFAULT};
     MetronomeSettings decoded;
     uint8_t wire[METRONOME_REQUEST_BYTES], restart;
     uint16_t token;
@@ -1409,17 +1412,28 @@ static void test_palm_mute_clock(void)
     PracticeStatistics stats = {0};
     run.command = metronome_publish(run.command, &decoded, restart);
     practice_stats_begin(&stats, decoded.take_id, decoded.analysis);
-    assert(practice_poll(&run, 12).state == METRONOME_PENDING);
-    const unsigned int speed = 120u * 4u, pulses_per_bar = 16u;
-    const uint32_t bar = expected_onset(pulses_per_bar, speed);
-    uint32_t onset = 0, pulse = 0, next = expected_onset(1, speed);
-    while (run.frame < 2u * bar)
+    const MetronomeTelemetry pending = practice_poll(&run, 12);
+    assert(pending.state == METRONOME_PENDING && metronome_palm_step(&decoded, &pending) == METRONOME_POSITION_INVALID);
+    const unsigned int speed = bpm * (subdivision + 1u), pulses_per_bar = beats * (subdivision + 1u);
+    const uint32_t lead_pulses = lead * pulses_per_bar;
+    const uint32_t practice_start = expected_onset(lead_pulses, speed);
+    const uint32_t end = expected_onset((lead + practice_bars) * pulses_per_bar, speed);
+    uint32_t onset = 0, pulse = 0, next = expected_onset(1, speed), renew = 0;
+    while (run.frame < end)
     {
         int32_t out[FRAMES * 2u] = {0};
-        const uint32_t remaining = 2u * bar - run.frame;
-        const uint32_t count = remaining < FRAMES ? remaining : FRAMES;
-        if (run.frame % (21u * FRAMES) == 0)
+        const uint32_t remaining = end - run.frame;
+        uint32_t count = remaining < FRAMES ? remaining : FRAMES;
+        /* Poll on the last rendered frame before each pulse AND on its onset. */
+        if (run.frame == next)
+            count = 1;
+        else if (next - run.frame < count)
+            count = next - run.frame;
+        if (run.frame >= renew)
+        {
             run.command = metronome_publish(run.command, &decoded, 0);
+            renew = run.frame + 21u * FRAMES;
+        }
         metronome_mix(&run.engine, &run.command, out, count, 0);
         for (uint32_t j = 0; j < count; ++j)
         {
@@ -1429,24 +1443,418 @@ static void test_palm_mute_clock(void)
                 next = expected_onset(++pulse + 1u, speed);
             }
             const uint32_t age = run.frame + j - onset;
-            const int32_t sample = age < TICK_FRAMES ? tones[pulse % pulses_per_bar ? 0 : BELL][2u * age] : 0;
+            const unsigned int tone = accent && pulse % pulses_per_bar == 0 ? BELL : sound;
+            const int32_t sample = age < TICK_FRAMES ? tones[tone][2u * age] : 0;
             const int32_t tick = sample * (1 << settings.volume);
             assert(out[2u * j] == tick && out[2u * j + 1u] == tick);
         }
         run.frame += count;
         const MetronomeTelemetry live = practice_poll(&run, 13);
-        const int in_count = run.frame <= bar;
+        const int in_count = run.frame <= practice_start;
         assert(live.state == (in_count ? METRONOME_LEAD_IN : METRONOME_PRACTICE));
-        assert(live.position == pulse % pulses_per_bar && live.lead_in_bar == in_count);
-        assert(live.take.frames == (in_count ? 0 : run.frame - bar));
-        assert(live.take.bars == (run.frame == 2u * bar));
+        assert(live.position == pulse % pulses_per_bar && live.lead_in_bar == (in_count ? pulse / pulses_per_bar + 1u : 0));
+        assert(!live.analysis.hits && !live.analysis.missed && !live.analysis.extra && !live.calibration.state);
+        assert(live.take.frames == (in_count ? 0u : run.frame - practice_start));
+        if (in_count)
+        {
+            assert(live.palm == METRONOME_PALM_NONE && !live.take.bars);
+            assert(metronome_palm_step(&decoded, &live) == METRONOME_POSITION_INVALID);
+        }
+        else
+        {
+            const uint32_t practice_pulse = pulse - lead_pulses;
+            assert(live.take.bars == (practice_pulse + (run.frame == next)) / pulses_per_bar);
+            assert(metronome_palm_step(&decoded, &live) == practice_pulse % METRONOME_PALM_STEPS);
+        }
         practice_stats_receive(&stats, decoded.take_id, &live, 200);
     }
     const MetronomeTelemetry final = stats_stop(&run, metronome_no_telemetry(0), 14);
     assert(final.position == METRONOME_POSITION_INVALID && final.take.state == METRONOME_TAKE_CLOSED);
+    assert(metronome_palm_step(&decoded, &final) == METRONOME_POSITION_INVALID);
     practice_stats_receive(&stats, decoded.take_id, &final, 200);
-    assert(stats.summary.frames == bar && stats.summary.bars == 1 && !stats.open);
+    assert(stats.summary.frames == end - practice_start && stats.summary.bars == practice_bars && !stats.open);
     assert(!stats.summary.picking_valid && !stats.summary.bend_target && !stats.summary.partial);
+}
+
+static MetronomeTelemetry picking_calibrate(const int offsets[METRONOME_PICK_CAL_SAMPLES], unsigned int dropouts)
+{
+    const MetronomeSettings settings = {.config = metronome_pack_config(METRONOME_PICK_CAL_BPM, 0, 1, 1, 0, 1),
+        .analysis = METRONOME_ANALYSIS_PICKING, .calibration = METRONOME_CAL_PICKING};
+    PracticeRun run = {0};
+    run.command = metronome_publish(run.command, &settings, 1);
+    assert(metronome_valid_request(&settings, 1));
+    for (unsigned int i = 0; i < METRONOME_PICK_CAL_SAMPLES; ++i)
+    {
+        const int32_t tick = (int32_t)expected_onset(i + 1u, METRONOME_PICK_CAL_BPM);
+        if (dropouts & (1u << i))
+        {
+            practice_until(&run, (uint32_t)tick - 150u * METRONOME_SAMPLE_RATE / 1000u);
+            practice_feed(&run, 64u, 0, 0);
+        }
+        practice_until(&run, (uint32_t)(tick + offsets[i] * (int32_t)METRONOME_SAMPLE_RATE / 1000));
+        practice_feed(&run, 900u, 240000, 1);
+        const MetronomeTelemetry live = practice_poll(&run, 1);
+        assert(live.calibration.count == i && live.calibration.state == METRONOME_CAL_COLLECTING);
+        assert(!live.take.frames && !live.take.bars && !live.analysis.hits && !live.analysis.missed && !live.analysis.extra);
+    }
+    practice_until(&run, expected_onset(METRONOME_PICK_CAL_SAMPLES + 1u, METRONOME_PICK_CAL_BPM));
+    const MetronomeTelemetry live = practice_poll(&run, 2);
+    assert(live.calibration.count == METRONOME_PICK_CAL_SAMPLES && !live.take.frames && !live.take.bars);
+    const MetronomeTelemetry stopped = stats_stop(&run, metronome_no_telemetry(0), 3);
+    assert(stopped.take.state == METRONOME_TAKE_CLOSED && !stopped.take.frames && !stopped.take.bars);
+    assert(!stopped.calibration.state && !stopped.analysis.hits && !stopped.analysis.missed && !stopped.analysis.extra);
+    run.command = metronome_publish(run.command, &settings, 1);
+    assert(practice_poll(&run, 4).state == METRONOME_PENDING);
+    practice_feed(&run, 2000, 0, 1);
+    assert(practice_poll(&run, 5).calibration.count == 0);
+    return live;
+}
+
+static void test_picking_calibration(void)
+{
+    const int late[] = {51, -105, 50, 49, 48, 190, 52, 50, 51};
+    const int early[] = {-53, -49, -50, 175, -49, -50, -52, -155, -51};
+    const int uneven[] = {5, 65, -100, 120, 45, -45, -66, -22, 23};
+    const int out_of_range[] = {73, 72, 81, 80, 77, 73, 79, 78, 70};
+    MetronomeTelemetry live = picking_calibrate(late, 0);
+    assert(live.calibration.state == METRONOME_CAL_READY && abs(live.calibration.value - 50) <= 1);
+    live = picking_calibrate(early, 0);
+    assert(live.calibration.state == METRONOME_CAL_READY && abs(live.calibration.value + 50) <= 1);
+    live = picking_calibrate(uneven, 0);
+    assert(live.calibration.state == METRONOME_CAL_REJECTED && !live.calibration.value);
+    live = picking_calibrate(out_of_range, 0);
+    assert(live.calibration.state == METRONOME_CAL_REJECTED && !live.calibration.value);
+
+    const int consistent[] = {50, 50, 50, 50, 50, 50, 50, 50, 50};
+    /* Even with recovery complete before each first onset, that tick's
+     * bucket is spoiled. Clean buckets following dropouts still count. */
+    live = picking_calibrate(consistent, (1u << METRONOME_PICK_CAL_SAMPLES) - 1u);
+    assert(live.calibration.state == METRONOME_CAL_REJECTED && !live.calibration.value);
+    live = picking_calibrate(consistent, (1u << 0) | (1u << 7));
+    assert(live.calibration.state == METRONOME_CAL_READY && abs(live.calibration.value - 50) <= 1);
+
+    const MetronomeSettings settings = {.config = metronome_pack_config(METRONOME_PICK_CAL_BPM, 0, 1, 0, 0, 1),
+        .analysis = METRONOME_ANALYSIS_PICKING, .calibration = METRONOME_CAL_PICKING};
+    PracticeRun run = {0};
+    run.command = metronome_publish(run.command, &settings, 1);
+    practice_until(&run, expected_onset(1, METRONOME_PICK_CAL_BPM) + 10u);
+    practice_feed(&run, 800u, 200000, 1);
+    practice_feed(&run, 64u, 0, 0); /* Do not accept the interrupted bucket. */
+    practice_until(&run, expected_onset(PRACTICE_CAL_PICK_BEATS, METRONOME_PICK_CAL_BPM));
+    live = practice_poll(&run, 6);
+    assert(live.calibration.state == METRONOME_CAL_REJECTED && !live.calibration.value && !live.take.frames);
+    assert(run.engine.calibration.residuals[0] == PRACTICE_CAL_BAD_RESIDUAL);
+    play_muted(&run.engine, &run.command, 1);
+    int32_t tail[METRONOME_LEASE_SAMPLES * 2u] = {0};
+    metronome_mix(&run.engine, &run.command, tail, METRONOME_LEASE_SAMPLES, 1);
+    live = practice_poll(&run, 7);
+    assert(live.state == METRONOME_EXPIRED && !live.calibration.state && !live.calibration.count);
+}
+
+static void test_picking_offset_only_scores(void)
+{
+    for (int offset = -50; offset <= 50; offset += 100)
+    {
+        MetronomeEngine base = {0}, aligned = {0}, guide = {0};
+        MetronomeSettings settings = {.config = metronome_pack_config(72, 0, 1, 1, 2, 1),
+            .analysis = METRONOME_ANALYSIS_PICKING, .training.lead_in = 1, .volume = 2};
+        MetronomeCommand control = metronome_publish((MetronomeCommand){0}, &settings, 1);
+        settings.picking_offset_ms = (int8_t)offset;
+        MetronomeCommand corrected = metronome_publish((MetronomeCommand){0}, &settings, 1);
+        settings.picking_offset_ms = 0;
+        settings.training.lead_in = 0;
+        settings.calibration = METRONOME_CAL_PICKING;
+        MetronomeCommand calibration = metronome_publish((MetronomeCommand){0}, &settings, 1);
+        const uint32_t note = (uint32_t)((int32_t)expected_onset(5, 72) + offset * 441 / 10);
+        for (uint32_t frame = 0; frame < note + 600; frame += FRAMES)
+        {
+            int32_t in[FRAMES * 2u] = {0};
+            int32_t a[FRAMES * 2u] = {0}, b[FRAMES * 2u] = {0}, c[FRAMES * 2u] = {0};
+            for (unsigned int i = 0; i < FRAMES; ++i)
+                if (frame + i >= note && frame + i < note + 400u)
+                    in[2u * i] = ((frame + i) % 192u < 96 ? 200000 : -200000);
+            if (!(frame % (FRAMES * 21u)))
+            {
+                control = metronome_publish(control, &control.settings, 0);
+                corrected = metronome_publish(corrected, &corrected.settings, 0);
+                calibration = metronome_publish(calibration, &calibration.settings, 0);
+            }
+            metronome_process_block(&base, &control, a, in, FRAMES, 0);
+            metronome_process_block(&aligned, &corrected, b, in, FRAMES, 0);
+            metronome_process_block(&guide, &calibration, c, in, FRAMES, 0);
+            assert(memcmp(a, b, sizeof(a)) == 0 && memcmp(a, c, sizeof(a)) == 0);
+            const MetronomeTelemetry x = ack(&base, &control), y = ack(&aligned, &corrected);
+            assert(x.position == y.position && x.state == y.state && x.lead_in_bar == y.lead_in_bar);
+            assert(x.take.frames == y.take.frames && x.take.bars == y.take.bars);
+        }
+        assert(base.analysis.data.timing == (offset < 0 ? METRONOME_ATTACK_EARLY : METRONOME_ATTACK_LATE));
+        assert(!base.analysis.data.hits && aligned.analysis.data.hits == 1);
+        assert(aligned.analysis.data.timing == METRONOME_ATTACK_ON_TIME);
+    }
+}
+
+static void test_picking_offset_take_edges(void)
+{
+    const uint32_t sixty_ms = 60u * METRONOME_SAMPLE_RATE / 1000u;
+    for (unsigned int play_notes = 0; play_notes <= 1; ++play_notes)
+    {
+        PracticeRun run = {0};
+        const MetronomeSettings settings = {.config = metronome_pack_config(120, 3, 1, 0, 0, 1),
+            .analysis = METRONOME_ANALYSIS_PICKING, .picking_offset_ms = -60, .training.duration_minutes = 1};
+        assert(metronome_valid_request(&settings, 1));
+        run.command = metronome_publish(run.command, &settings, 1);
+        if (play_notes)
+        {
+            practice_until(&run, expected_onset(479, 480) - sixty_ms);
+            practice_feed(&run, 600, 400000, 1); /* Offset applies to the last rendered pulse. */
+            practice_until(&run, METRONOME_MINUTE_SAMPLES - sixty_ms);
+            practice_feed(&run, 600, 400000, 1); /* Physical pulse 480 is at the excluded deadline. */
+        }
+        practice_until(&run, METRONOME_MINUTE_SAMPLES);
+        const MetronomeTelemetry final = practice_poll(&run, 1);
+        assert(final.state == METRONOME_COMPLETE && final.take.frames == METRONOME_MINUTE_SAMPLES);
+        /* The launch window ended before the take; the second was primed. */
+        assert(final.analysis.hits == play_notes && final.analysis.missed == 478u - play_notes);
+        assert(final.analysis.extra == play_notes);
+    }
+
+    PracticeRun run = {0};
+    const MetronomeSettings settings = {.config = metronome_pack_config(250, 3, 1, 0, 0, 1),
+        .analysis = METRONOME_ANALYSIS_PICKING, .picking_offset_ms = 60,
+        .training = {.duration_minutes = 1, .lead_in = 1}};
+    assert(metronome_valid_request(&settings, 1));
+    run.command = metronome_publish(run.command, &settings, 1);
+    const uint32_t start = expected_onset(16, 1000), end = start + METRONOME_MINUTE_SAMPLES;
+    /* Past detector priming but still inside the displaced final count-in
+     * window, were it incorrectly allowed to overlap the take. */
+    practice_until(&run, start + (PRACTICE_START_CELLS + 1u) * PRACTICE_CELL_SAMPLES);
+    practice_feed(&run, 500, 400000, 1);
+    MetronomeTelemetry live = practice_poll(&run, 2);
+    assert(!live.analysis.hits && !live.analysis.missed && live.analysis.extra == 1);
+    /* The shift puts the last real click's center at the excluded deadline,
+     * but its window must still match attacks before the deadline. */
+    practice_until(&run, end - 10u * METRONOME_SAMPLE_RATE / 1000u);
+    practice_feed(&run, 350, 400000, 1);
+    practice_until(&run, end);
+    live = practice_poll(&run, 3);
+    assert(live.state == METRONOME_COMPLETE && live.take.frames == METRONOME_MINUTE_SAMPLES);
+    assert(live.analysis.hits == 1 && live.analysis.missed == 999 && live.analysis.extra == 1);
+}
+
+static PracticeRun palm_start(uint8_t stage, uint8_t muted_max, uint8_t open_min)
+{
+    PracticeRun run = {0};
+    /* The silent reference stages must work on an alternate grid too. */
+    const MetronomeSettings settings = {.config = metronome_pack_config(137, 1, 2, 0, 2, 1),
+        .analysis = METRONOME_ANALYSIS_PALM, .calibration = stage, .palm_muted_max = muted_max,
+        .palm_open_min = open_min};
+    assert(metronome_valid_request(&settings, 1));
+    run.command = metronome_publish(run.command, &settings, 1);
+    return run;
+}
+
+static void palm_note(PracticeRun *run, uint32_t frames, int amplitude, double decay_ms)
+{
+    const double step = exp(-1000.0 / (decay_ms * METRONOME_SAMPLE_RATE));
+    double envelope = amplitude;
+    unsigned int age = 0;
+    while (frames)
+    {
+        int32_t in[FRAMES * 2u], out[FRAMES * 2u] = {0};
+        const uint32_t count = frames > FRAMES ? FRAMES : frames;
+        for (unsigned int i = 0; i < count; ++i)
+        {
+            const double phase = 6.28318530718 * (age++ % 535u) / 535.0;
+            in[i * 2u] = (int32_t)(envelope * (0.8 * cos(phase) + 0.2 * cos(2 * phase)));
+            in[i * 2u + 1u] = 1000000;
+            envelope *= step;
+        }
+        metronome_process_block(&run->engine, &run->command, out, in, count, 0);
+        if (run->command.settings.calibration)
+            for (unsigned int i = 0; i < count * 2u; ++i)
+                assert(out[i] == 0); /* Reference takes have no click. */
+        frames -= count;
+        run->frame += count;
+    }
+}
+
+static int16_t palm_reference(uint8_t stage, const double decay[3], uint8_t expected_state)
+{
+    PracticeRun run = palm_start(stage, 0, 0);
+    for (unsigned int i = 0; i < METRONOME_PALM_CAL_SAMPLES; ++i)
+    {
+        practice_until(&run, run.frame + 24000u);
+        palm_note(&run, 4000, 100000 * (int)(i + 1u), decay[i]);
+        const MetronomeTelemetry live = practice_poll(&run, 1);
+        assert(live.calibration.count == i + 1 && !live.take.frames && !live.take.bars && !live.palm);
+        assert(live.calibration.state == (i < 2 ? METRONOME_CAL_COLLECTING : expected_state));
+    }
+    return practice_poll(&run, 2).calibration.value;
+}
+
+static void test_palm_classification(void)
+{
+    const double muted[] = {7.0, 8.0, 9.0}, open[] = {100.0, 110.0, 115.0}, mixed[] = {8.0, 110.0, 100.0};
+    const uint8_t muted_max = (uint8_t)palm_reference(METRONOME_CAL_PALM_MUTED, muted, METRONOME_CAL_READY);
+    const uint8_t open_min = (uint8_t)palm_reference(METRONOME_CAL_PALM_OPEN, open, METRONOME_CAL_READY);
+    assert(metronome_valid_palm_reference(muted_max, open_min));
+    const uint8_t overlapping = (uint8_t)palm_reference(METRONOME_CAL_PALM_OPEN, muted, METRONOME_CAL_READY);
+    assert(!metronome_valid_palm_reference(muted_max, overlapping));
+    assert(!palm_reference(METRONOME_CAL_PALM_MUTED, mixed, METRONOME_CAL_REJECTED));
+
+    PracticeRun run = palm_start(METRONOME_CAL_NONE, muted_max, open_min);
+    const struct { double decay; int amplitude; uint8_t classification; } cases[] = {
+        {8, 75000, METRONOME_PALM_MUTED}, {8, 900000, METRONOME_PALM_MUTED},
+        {110, 75000, METRONOME_PALM_OPEN}, {110, 900000, METRONOME_PALM_OPEN},
+        {28, 230000, METRONOME_PALM_UNCLASSIFIED}, {110, 11000, METRONOME_PALM_UNCLASSIFIED}
+    };
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(*cases); ++i)
+    {
+        practice_until(&run, run.frame + 16000u);
+        palm_note(&run, 4000, cases[i].amplitude, cases[i].decay);
+        const MetronomeTelemetry live = practice_poll(&run, 1);
+        assert(live.palm == cases[i].classification && !live.analysis.hits && !live.analysis.missed && !live.analysis.extra);
+    }
+
+    practice_until(&run, run.frame + 16000u);
+    palm_note(&run, 300u, 180000, 8.0);
+    palm_note(&run, 3500u, 700000, 110.0); /* A still earlier, conspicuous second rise. */
+    assert(practice_poll(&run, 2).palm == METRONOME_PALM_UNCLASSIFIED);
+    practice_until(&run, run.frame + 16000u);
+    palm_note(&run, 850u, 200000, 8.0);
+    palm_note(&run, 3500u, 500000, 110.0); /* Relative rise inside onset lockout. */
+    assert(practice_poll(&run, 2).palm == METRONOME_PALM_UNCLASSIFIED);
+    practice_until(&run, run.frame + 16000u);
+    palm_note(&run, 1850u, 240000, 8.0);
+    palm_note(&run, 3500u, 500000, 110.0); /* Retrigger after lockout but before decision. */
+    assert(practice_poll(&run, 3).palm == METRONOME_PALM_UNCLASSIFIED);
+    practice_until(&run, run.frame + 16000u);
+    palm_note(&run, 950u, 150000, 110.0);
+    practice_feed(&run, 64, 0, 0);
+    practice_until(&run, run.frame + 4500u);
+    assert(practice_poll(&run, 4).palm == METRONOME_PALM_UNCLASSIFIED);
+    palm_note(&run, 4000u, 150000, 110.0);
+    assert(practice_poll(&run, 5).palm == METRONOME_PALM_OPEN);
+    int32_t audio[FRAMES * 2u] = {0};
+    metronome_process_block(&run.engine, &run.command, audio, audio, FRAMES, 1);
+    assert(practice_poll(&run, 6).palm == METRONOME_PALM_UNCLASSIFIED);
+    assert(stats_stop(&run, metronome_no_telemetry(0), 7).palm == METRONOME_PALM_NONE);
+
+    run = palm_start(METRONOME_CAL_PALM_MUTED, 0, 0);
+    practice_until(&run, run.frame + 13000u);
+    palm_note(&run, 850u, 150000, 8.0);
+    palm_note(&run, 3500u, 450000, 110.0);
+    assert(!practice_poll(&run, 7).calibration.count);
+    practice_until(&run, PRACTICE_CAL_PALM_SECONDS * METRONOME_SAMPLE_RATE);
+    assert(practice_poll(&run, 8).calibration.state == METRONOME_CAL_REJECTED);
+}
+
+static void test_palm_raw_rise_spacing(uint16_t spacing)
+{
+    PracticePalm palm = {.since_rise = spacing};
+    const unsigned int blocked = 20u + spacing, allowed = blocked + spacing + 1u;
+    uint8_t ratio;
+    for (unsigned int i = 0; i <= allowed + PRACTICE_PALM_GUARD; ++i)
+    {
+        const uint8_t onset = i == 0 || i == blocked || i == allowed;
+        /* Both rises are inside the shared 49-cell onset lockout. The
+         * first cancels the capture, the second is seen while idle. */
+        const PracticeEnvelope cell = {.ready = 1, .amplitude = 400,
+            .rise = onset || i == 20 || i == 40};
+        const uint8_t captured = practice_palm_cell(&palm, cell, onset, spacing, &ratio);
+        assert(captured == (i == allowed + PRACTICE_PALM_GUARD));
+    }
+}
+
+static void test_calibration_wire(void)
+{
+    uint8_t request[METRONOME_REQUEST_BYTES], reply[METRONOME_REPLY_BYTES], restart;
+    uint16_t token;
+    MetronomeSettings decoded;
+    MetronomeTelemetry readback;
+    MetronomeSettings settings = {.config = metronome_pack_config(120, 2, 1, 0, 0, 1),
+        .analysis = METRONOME_ANALYSIS_PICKING, .picking_offset_ms = -60};
+    metronome_encode_request(request, &settings, 1, 55);
+    assert(request[27] == 0 && request[28] == 4 && request[29] == 0 && request[30] == 0);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(token == 55 && restart && metronome_same_settings(&settings, &decoded));
+    request[16] = 7; /* A v7 frame must not silently acquire a calibration field. */
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[16] = 8;
+    request[28] = 3;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[28] = 125;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    settings.picking_offset_ms = 60;
+    metronome_encode_request(request, &settings, 1, 55);
+    assert(request[28] == 124 && metronome_decode_request(request, &decoded, &restart, &token));
+    assert(decoded.picking_offset_ms == 60);
+    request[27] = METRONOME_CAL_PICKING;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[28] = 64;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token)); /* Wrong grid for calibration. */
+
+    settings = (MetronomeSettings){.config = metronome_pack_config(72, 0, 1, 0, 0, 1),
+        .analysis = METRONOME_ANALYSIS_PICKING, .calibration = METRONOME_CAL_PICKING};
+    metronome_encode_request(request, &settings, 1, 55);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(metronome_same_settings(&settings, &decoded));
+    request[11] = 1;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    MetronomeTelemetry live = {.position = 0, .bpm = 72, .state = METRONOME_PRACTICE, .take.state = METRONOME_TAKE_ACTIVE,
+        .calibration = {.value = -49, .state = METRONOME_CAL_READY, .count = METRONOME_PICK_CAL_SAMPLES}};
+    metronome_encode_reply(reply, 1, &live, 55);
+    assert(reply[64] == 0 && reply[65] == METRONOME_CAL_READY && reply[66] == 9 && reply[67] == 15 && reply[68] == 0);
+    assert(metronome_decode_reply(reply, &settings, 55, &readback) && readback.calibration.value == -49);
+    reply[14] = 7;
+    assert(!metronome_decode_reply(reply, &settings, 55, &readback));
+    reply[14] = 8;
+    reply[66] = 8;
+    assert(!metronome_decode_reply(reply, &settings, 55, &readback));
+    reply[66] = 9;
+    reply[16] = 1; /* No scoring data in calibration. */
+    assert(!metronome_decode_reply(reply, &settings, 55, &readback));
+    reply[16] = 0;
+    reply[49] = 1; /* No credited frames in calibration. */
+    assert(!metronome_decode_reply(reply, &settings, 55, &readback));
+
+    settings = (MetronomeSettings){.config = metronome_pack_config(137, 1, 2, 0, 2, 1),
+        .analysis = METRONOME_ANALYSIS_PALM, .calibration = METRONOME_CAL_PALM_OPEN};
+    metronome_encode_request(request, &settings, 1, 56);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(metronome_same_settings(&settings, &decoded));
+    live.bpm = 137;
+    live.calibration.count = 3;
+    live.calibration.value = 127;
+    metronome_encode_reply(reply, 1, &live, 56);
+    assert(reply[67] == 63 && reply[68] == 1);
+    assert(metronome_decode_reply(reply, &settings, 56, &readback) && readback.calibration.value == 127);
+    reply[68] = 0x80;
+    assert(!metronome_decode_reply(reply, &settings, 56, &readback));
+
+    settings.calibration = 0;
+    settings.palm_muted_max = 16;
+    settings.palm_open_min = 60;
+    metronome_encode_request(request, &settings, 1, 57);
+    assert(request[29] == 16 && request[30] == 60 && metronome_decode_request(request, &decoded, &restart, &token));
+    assert(metronome_same_settings(&settings, &decoded));
+    request[30] = 26; /* References are too close. */
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[30] = 60;
+    request[20] = METRONOME_ANALYSIS_DYNAMICS; /* References are only for Palm Mute. */
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    live.calibration = (MetronomeCalibrationTelemetry){0};
+    live.palm = METRONOME_PALM_OPEN;
+    metronome_encode_reply(reply, 1, &live, 57);
+    assert(reply[64] == METRONOME_PALM_OPEN && metronome_decode_reply(reply, &settings, 57, &readback));
+    assert(readback.palm == METRONOME_PALM_OPEN);
+    reply[64] = METRONOME_PALM_OPEN + 1;
+    assert(!metronome_decode_reply(reply, &settings, 57, &readback));
+    reply[64] = METRONOME_PALM_OPEN;
+    settings.palm_muted_max = settings.palm_open_min = 0;
+    assert(!metronome_decode_reply(reply, &settings, 57, &readback));
+    reply[64] = METRONOME_PALM_UNCLASSIFIED;
+    assert(metronome_decode_reply(reply, &settings, 57, &readback));
 }
 
 int main(void)
@@ -1478,6 +1886,13 @@ int main(void)
     test_dynamics();
     test_picking();
     test_picking_tolerance();
+    test_picking_calibration();
+    test_picking_offset_only_scores();
+    test_picking_offset_take_edges();
+    test_calibration_wire();
+    test_palm_classification();
+    test_palm_raw_rise_spacing(PRACTICE_PALM_GUARD);
+    test_palm_raw_rise_spacing(PRACTICE_PALM_CAL_SPACING);
     test_analysis_wire();
     test_bends();
     test_bend_wire();
@@ -1487,7 +1902,10 @@ int main(void)
     test_mode_timer_and_cue();
     test_live_volume();
     test_attack_count_in();
-    test_palm_mute_clock();
+    test_palm_mute_clock(120, 3, 1, 4, 1, 0, 1, 1); /* Default. */
+    test_palm_mute_clock(137, 0, 0, 3, 0, 2, 1, 5); /* 3 pulses/bar, Beep; cursor crosses downbeats. */
+    test_palm_mute_clock(173, 2, 0, 3, 1, 1, 2, 3); /* 9 pulses/bar, Wood + bell, fractional count-in. */
+    test_palm_mute_clock(137, 2, 2, 6, 0, 1, 0, 3); /* 18 pulses/bar, no count-in. */
     puts("metronome, practice analysis, statistics and protocol tests passed");
     return 0;
 }

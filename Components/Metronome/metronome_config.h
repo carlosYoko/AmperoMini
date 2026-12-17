@@ -127,8 +127,29 @@ enum
     METRONOME_ANALYSIS_NONE,
     METRONOME_ANALYSIS_PICKING,
     METRONOME_ANALYSIS_DYNAMICS,
-    METRONOME_ANALYSIS_BENDS
+    METRONOME_ANALYSIS_BENDS,
+    METRONOME_ANALYSIS_PALM
 };
+
+enum
+{
+    METRONOME_CAL_NONE,
+    METRONOME_CAL_PICKING,
+    METRONOME_CAL_PALM_MUTED,
+    METRONOME_CAL_PALM_OPEN
+};
+
+#define METRONOME_PICK_CAL_BPM 72u
+#define METRONOME_PICK_CAL_SAMPLES 9u
+#define METRONOME_PICK_OFFSET_MAX_MS 60
+#define METRONOME_PALM_CAL_SAMPLES 3u
+#define METRONOME_PALM_RATIO_MAX 127u
+#define METRONOME_PALM_CAL_MIN_GAP 14
+
+static inline uint8_t metronome_valid_palm_reference(uint8_t muted, uint8_t open)
+{
+    return open <= METRONOME_PALM_RATIO_MAX && (int)open - muted >= METRONOME_PALM_CAL_MIN_GAP;
+}
 
 typedef struct
 {
@@ -138,6 +159,9 @@ typedef struct
     uint8_t analysis;
     uint32_t take_id; /* MCU keeps this constant through renewals and Stop. */
     uint8_t volume;   /* Click and completion cue level, independent of master. */
+    uint8_t calibration;
+    int8_t picking_offset_ms; /* Signed detected-onset delay, for matching only. */
+    uint8_t palm_muted_max, palm_open_min; /* Both zero until calibrated. */
 } MetronomeSettings;
 
 static inline uint8_t metronome_burst_pulses(uint8_t index)
@@ -243,6 +267,29 @@ typedef struct
     uint8_t state;
 } MetronomeTake;
 
+enum
+{
+    METRONOME_PALM_NONE, /* No attack yet (or input unavailable). */
+    METRONOME_PALM_UNCLASSIFIED,
+    METRONOME_PALM_MUTED,
+    METRONOME_PALM_OPEN
+};
+
+enum
+{
+    METRONOME_CAL_IDLE,
+    METRONOME_CAL_COLLECTING,
+    METRONOME_CAL_READY,
+    METRONOME_CAL_REJECTED
+};
+
+typedef struct
+{
+    int16_t value; /* Ready only: signed ms, or an endpoint of a palm reference. */
+    uint8_t state;
+    uint8_t count;
+} MetronomeCalibrationTelemetry;
+
 typedef struct
 {
     uint16_t remaining_seconds;
@@ -254,6 +301,8 @@ typedef struct
     MetronomeAnalysisTelemetry analysis;
     MetronomeBendTelemetry bend;
     MetronomeTake take;
+    uint8_t palm;
+    MetronomeCalibrationTelemetry calibration;
 } MetronomeTelemetry;
 
 static inline uint8_t metronome_same_take(const MetronomeSettings *a, const MetronomeSettings *b)
@@ -264,7 +313,9 @@ static inline uint8_t metronome_same_take(const MetronomeSettings *a, const Metr
            a->training.duration_minutes == b->training.duration_minutes && a->training.lead_in == b->training.lead_in &&
            a->pattern.mode == b->pattern.mode && a->pattern.burst_index == b->pattern.burst_index &&
            a->pattern.rest_index == b->pattern.rest_index && a->analysis == b->analysis &&
-           a->take_id == b->take_id;
+           a->take_id == b->take_id && a->calibration == b->calibration &&
+           a->picking_offset_ms == b->picking_offset_ms && a->palm_muted_max == b->palm_muted_max &&
+           a->palm_open_min == b->palm_open_min;
 }
 
 static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
@@ -308,10 +359,31 @@ static inline uint8_t metronome_valid_pattern(const MetronomeSettings *settings)
             (pattern->mode == METRONOME_PATTERN_SILENT_CLICK && !metronome_has_ramp_or_lead(&settings->training)));
 }
 
+static inline uint8_t metronome_valid_feedback_settings(const MetronomeSettings *settings)
+{
+    const uint8_t mode = settings->analysis, cal = settings->calibration;
+    if (settings->picking_offset_ms && (mode != METRONOME_ANALYSIS_PICKING || cal ||
+        settings->picking_offset_ms < -METRONOME_PICK_OFFSET_MAX_MS ||
+        settings->picking_offset_ms > METRONOME_PICK_OFFSET_MAX_MS))
+        return 0;
+    if ((settings->palm_muted_max || settings->palm_open_min) && (mode != METRONOME_ANALYSIS_PALM || cal ||
+        !metronome_valid_palm_reference(settings->palm_muted_max, settings->palm_open_min)))
+        return 0;
+    if (!cal)
+        return 1;
+    if (metronome_has_training(&settings->training))
+        return 0;
+    if (cal == METRONOME_CAL_PICKING)
+        return mode == METRONOME_ANALYSIS_PICKING && metronome_bpm(settings->config) == METRONOME_PICK_CAL_BPM &&
+               !metronome_subdivision(settings->config);
+    return mode == METRONOME_ANALYSIS_PALM && (cal == METRONOME_CAL_PALM_MUTED || cal == METRONOME_CAL_PALM_OPEN);
+}
+
 static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
 {
     return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
-           metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_BENDS &&
+           metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_PALM &&
+           metronome_valid_feedback_settings(settings) &&
            settings->volume < METRONOME_VOLUME_COUNT &&
            (!settings->analysis || (settings->pattern.mode == METRONOME_PATTERN_CONTINUOUS &&
                                     settings->training.mode == METRONOME_RAMP_NONE &&
@@ -355,13 +427,34 @@ static inline uint8_t metronome_valid_bend(uint8_t active, const MetronomeBendTe
     return !bend->cents && (bend->status != METRONOME_BEND_CAPTURING || !bend->base_decihz);
 }
 
+static inline uint8_t metronome_valid_feedback(const MetronomeSettings *settings, const MetronomeTelemetry *data)
+{
+    const MetronomeCalibrationTelemetry *cal = &data->calibration;
+    const uint8_t active = data->state == METRONOME_PRACTICE;
+    if (data->palm && (!active || settings->analysis != METRONOME_ANALYSIS_PALM || settings->calibration ||
+        data->palm > METRONOME_PALM_OPEN || (data->palm >= METRONOME_PALM_MUTED && !settings->palm_open_min)))
+        return 0;
+    if (!settings->calibration || !active)
+        return !cal->state && !cal->count && !cal->value;
+    const uint8_t picking = settings->calibration == METRONOME_CAL_PICKING;
+    const uint8_t samples = picking ? METRONOME_PICK_CAL_SAMPLES : METRONOME_PALM_CAL_SAMPLES;
+    if (cal->state == METRONOME_CAL_COLLECTING)
+        return cal->count < samples && !cal->value;
+    if (cal->state == METRONOME_CAL_REJECTED)
+        return cal->count <= samples && !cal->value;
+    return cal->state == METRONOME_CAL_READY && cal->count == samples && (picking ?
+           (cal->value >= -METRONOME_PICK_OFFSET_MAX_MS && cal->value <= METRONOME_PICK_OFFSET_MAX_MS) :
+           (cal->value >= 0 && cal->value <= (int)METRONOME_PALM_RATIO_MAX));
+}
+
 static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *settings, const MetronomeTelemetry *data)
 {
     const MetronomeTraining *training = &settings->training;
     const uint8_t enabled = (settings->config & METRONOME_ENABLED) != 0;
     const uint8_t take = data->take.state;
     const uint8_t final = take == METRONOME_TAKE_CLOSED || take == METRONOME_TAKE_COMPLETE;
-    const uint8_t mode = final && settings->analysis == METRONOME_ANALYSIS_DYNAMICS ? METRONOME_ANALYSIS_NONE :
+    const uint8_t mode = settings->calibration || (final && settings->analysis == METRONOME_ANALYSIS_DYNAMICS) ?
+        METRONOME_ANALYSIS_NONE :
         ((enabled && data->state == METRONOME_PRACTICE) || final ? settings->analysis : METRONOME_ANALYSIS_NONE);
     const uint8_t expected = data->state == METRONOME_COMPLETE ? METRONOME_TAKE_COMPLETE :
         data->state == METRONOME_EXPIRED ? METRONOME_TAKE_EXPIRED :
@@ -370,9 +463,12 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
     if (take > METRONOME_TAKE_EXPIRED || (enabled ? take != expected : take == METRONOME_TAKE_ACTIVE) ||
         ((take == METRONOME_TAKE_NONE || take == METRONOME_TAKE_EXPIRED || data->state == METRONOME_LEAD_IN) &&
           (data->take.frames || data->take.bars)) ||
+        (settings->calibration && (data->take.frames || data->take.bars || take == METRONOME_TAKE_COMPLETE)) ||
+        !metronome_valid_feedback(settings, data) ||
         (settings->analysis == METRONOME_ANALYSIS_BENDS && data->take.bars) ||
         (data->take.bars > data->take.frames / (METRONOME_SAMPLE_RATE * 60u * 3u / METRONOME_BPM_MAX)) ||
-        !metronome_valid_analysis(mode == METRONOME_ANALYSIS_BENDS ? METRONOME_ANALYSIS_NONE : mode,
+        !metronome_valid_analysis(mode == METRONOME_ANALYSIS_PICKING || mode == METRONOME_ANALYSIS_DYNAMICS ?
+                                  mode : METRONOME_ANALYSIS_NONE,
                                   &data->analysis) ||
         !metronome_valid_bend(mode == METRONOME_ANALYSIS_BENDS && (!final || data->bend.status), &data->bend) ||
         (final && (data->analysis.signal || (data->bend.status && data->bend.status != METRONOME_BEND_TRACKING))))
@@ -415,9 +511,10 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 7u
-#define METRONOME_REQUEST_BYTES 27u
-#define METRONOME_REPLY_BYTES 64u
+#define METRONOME_WIRE_VERSION 8u
+#define METRONOME_REQUEST_BYTES 31u
+#define METRONOME_REPLY_BYTES 69u
+#define METRONOME_OFFSET_WIRE_BIAS 64
 #define METRONOME_BEND_WIRE_BIAS 8192 /* Signed cents, offset binary; zero cents = 8192. */
 
 static inline void metronome_write_nibbles(volatile uint8_t *wire, unsigned int count, uint16_t value)
@@ -485,6 +582,10 @@ static inline void metronome_encode_request(volatile uint8_t *wire, const Metron
     wire[20] = settings->analysis;
     metronome_write_groups(wire + 21, 5, settings->take_id);
     wire[26] = settings->volume;
+    wire[27] = settings->calibration;
+    wire[28] = (uint8_t)(METRONOME_OFFSET_WIRE_BIAS + settings->picking_offset_ms);
+    wire[29] = settings->palm_muted_max;
+    wire[30] = settings->palm_open_min;
 }
 
 static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, MetronomeSettings *settings,
@@ -509,6 +610,14 @@ static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, Met
     settings->analysis = wire[20];
     settings->take_id = (uint32_t)take_id;
     settings->volume = wire[26];
+    settings->calibration = wire[27];
+    const uint8_t offset = wire[28];
+    if (offset < METRONOME_OFFSET_WIRE_BIAS - METRONOME_PICK_OFFSET_MAX_MS ||
+        offset > METRONOME_OFFSET_WIRE_BIAS + METRONOME_PICK_OFFSET_MAX_MS)
+        return 0;
+    settings->picking_offset_ms = (int8_t)((int)offset - METRONOME_OFFSET_WIRE_BIAS);
+    settings->palm_muted_max = wire[29];
+    settings->palm_open_min = wire[30];
     return metronome_valid_request(settings, *restart);
 }
 
@@ -538,6 +647,10 @@ static inline void metronome_encode_reply(volatile uint8_t *wire, uint8_t ack,
     wire[48] = data->take.state;
     metronome_write_groups(wire + 49, 10, data->take.frames);
     metronome_write_groups(wire + 59, 5, data->take.bars);
+    wire[64] = data->palm;
+    wire[65] = data->calibration.state;
+    wire[66] = data->calibration.count;
+    metronome_write_groups(wire + 67, 2, (uint16_t)(METRONOME_OFFSET_WIRE_BIAS + data->calibration.value));
 }
 
 static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const MetronomeSettings *settings,
@@ -576,6 +689,14 @@ static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const
         !metronome_read_groups(wire + 59, 5, UINT32_MAX, &bars))
         return 0;
     data->take.bars = (uint32_t)bars;
+    data->palm = wire[64];
+    data->calibration.state = wire[65];
+    data->calibration.count = wire[66];
+    uint64_t value;
+    if (!metronome_read_groups(wire + 67, 2, METRONOME_OFFSET_WIRE_BIAS + METRONOME_PALM_RATIO_MAX, &value) ||
+        value < METRONOME_OFFSET_WIRE_BIAS - METRONOME_PICK_OFFSET_MAX_MS)
+        return 0;
+    data->calibration.value = (int16_t)((int)value - METRONOME_OFFSET_WIRE_BIAS);
     return metronome_valid_telemetry(settings, data);
 }
 

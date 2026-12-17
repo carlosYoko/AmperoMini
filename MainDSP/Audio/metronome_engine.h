@@ -3,6 +3,8 @@
 
 #include "practice_attack.h"
 #include "practice_bend.h"
+#include "practice_calibration.h"
+#include "practice_palm.h"
 
 #define METRONOME_MINUTE_SAMPLES (60u * METRONOME_SAMPLE_RATE)
 #define METRONOME_LEASE_SAMPLES ((METRONOME_SAMPLE_RATE * METRONOME_LEASE_MS) / 1000u)
@@ -55,6 +57,8 @@ typedef struct
     uint8_t measures_to_step;
     uint8_t terminal;
     PracticeAnalysis analysis;
+    PracticeCalibration calibration;
+    PracticePalm palm;
     PracticeBend bend;
     MetronomeBendTelemetry last_bend;
     uint64_t active_frames;
@@ -136,6 +140,12 @@ static inline void metronome_set_bpm(MetronomeEngine *engine, uint16_t config, u
     engine->increment = bpm * (metronome_subdivision(config) + 1u);
 }
 
+static inline uint8_t metronome_uses_attacks(uint8_t mode)
+{
+    return mode == METRONOME_ANALYSIS_PICKING || mode == METRONOME_ANALYSIS_DYNAMICS ||
+           mode == METRONOME_ANALYSIS_PALM;
+}
+
 static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCommand *command)
 {
     static const uint16_t steps[] = {METRONOME_OSC_STEP(1950u), METRONOME_OSC_STEP(610u), METRONOME_OSC_STEP(1190u)};
@@ -159,8 +169,12 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             practice_bend_reset(&engine->bend);
             engine->last_bend = (MetronomeBendTelemetry){0};
         }
-        if (previous == METRONOME_ANALYSIS_PICKING || previous == METRONOME_ANALYSIS_DYNAMICS)
+        if (metronome_uses_attacks(previous))
             engine->analysis = (PracticeAnalysis){0};
+        if (previous == METRONOME_ANALYSIS_PALM || command->settings.analysis == METRONOME_ANALYSIS_PALM)
+            engine->palm = (PracticePalm){.since_rise = PRACTICE_PALM_CAL_SPACING};
+        if (engine->command.settings.calibration || command->settings.calibration)
+            engine->calibration = (PracticeCalibration){0};
     }
 
     if (!(config & METRONOME_ENABLED) || engine->terminal)
@@ -174,9 +188,16 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             metronome_set_bpm(engine, config, metronome_bpm(config));
             engine->pulses_per_bar = metronome_pulses_per_bar(config);
             engine->phase = METRONOME_MINUTE_SAMPLES; /* Immediate downbeat on start or edit. */
-            if (command->settings.analysis == METRONOME_ANALYSIS_PICKING ||
-                command->settings.analysis == METRONOME_ANALYSIS_DYNAMICS)
+            if (metronome_uses_attacks(command->settings.analysis))
                 practice_prime(&engine->analysis, PRACTICE_START_CELLS);
+            if (command->settings.calibration)
+            {
+                engine->calibration.data.state = METRONOME_CAL_COLLECTING;
+                engine->calibration.low = METRONOME_PALM_RATIO_MAX;
+                engine->calibration.left = command->settings.calibration == METRONOME_CAL_PICKING ?
+                    PRACTICE_CAL_PICK_BEATS * METRONOME_MINUTE_SAMPLES / METRONOME_PICK_CAL_BPM :
+                    PRACTICE_CAL_PALM_SECONDS * METRONOME_SAMPLE_RATE;
+            }
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
             engine->cycle_step = 0;
@@ -261,7 +282,9 @@ static inline int32_t metronome_next_sample(MetronomeEngine *engine)
             ++engine->cycle_step;
         }
         engine->bell = engine->position == 0 && (engine->command.settings.config & METRONOME_ACCENT);
+        const uint8_t cal = engine->command.settings.calibration;
         engine->remaining = engine->command.settings.analysis != METRONOME_ANALYSIS_BENDS &&
+                            (cal == METRONOME_CAL_NONE || cal == METRONOME_CAL_PICKING) &&
                             metronome_pattern_audible(pattern, engine->cycle_step) ? METRONOME_TICK_SAMPLES : 0;
         engine->oscillator = 0;
         engine->bell_partial = 0;
@@ -369,10 +392,15 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         return;
     }
     engine->lease_samples -= frames;
-    const uint8_t mode = engine->command.settings.analysis;
-    const int32_t scale = 1 << engine->command.settings.volume;
-    const uint8_t attacks = mode == METRONOME_ANALYSIS_PICKING || mode == METRONOME_ANALYSIS_DYNAMICS;
+    const MetronomeSettings *settings = &engine->command.settings;
+    const uint8_t mode = settings->analysis, stage = settings->calibration;
+    const int32_t scale = 1 << settings->volume;
+    const uint8_t picking = mode == METRONOME_ANALYSIS_PICKING && !stage;
+    const uint8_t attacks = metronome_uses_attacks(mode);
     PracticeAnalysis *analysis = &engine->analysis;
+    PracticeCalibration *cal = &engine->calibration;
+    if (muted)
+        codec_input = 0;
     if (mode == METRONOME_ANALYSIS_BENDS)
     {
         const uint32_t bend_frames = engine->practice_left && engine->practice_left < frames ?
@@ -386,14 +414,18 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         /* No measurement from this block. Discard a partial peak and prime
          * the detector on resume so a sustained note isn't a new onset. */
         practice_prime(analysis, PRACTICE_REFRACTORY_CELLS);
+        if (mode == METRONOME_ANALYSIS_PALM && !engine->lead_in_left)
+            practice_palm_interrupt(&engine->palm);
     }
 
     /* Phase limits are exact sample distances from the scheduled tick:
      * late uses floor(phase / increment), early uses ceil(distance / increment).
      * No divisions or separate clock per frame. Run settings require a
      * constant tempo for the analysis modes. */
-    const uint32_t pulse_frames = mode == METRONOME_ANALYSIS_PICKING ?
-                                  METRONOME_MINUTE_SAMPLES / engine->increment : 0u;
+    const uint32_t pulse_frames = picking ? METRONOME_MINUTE_SAMPLES / engine->increment : 0u;
+    const int32_t offset_frames = settings->picking_offset_ms * (int32_t)METRONOME_SAMPLE_RATE / 1000;
+    const int32_t offset_phase = offset_frames * engine->increment;
+    const uint16_t palm_spacing = stage ? PRACTICE_PALM_CAL_SPACING : PRACTICE_PALM_GUARD;
     uint32_t match = (METRONOME_SAMPLE_RATE * PRACTICE_MATCH_MS) / 1000u;
     uint32_t on_time = (METRONOME_SAMPLE_RATE * PRACTICE_ON_TIME_MS) / 1000u;
     /* Keep a gap between adjacent windows at fast subdivisions, and leave
@@ -408,6 +440,8 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     const uint32_t late_on_end = (on_time + 1u) * engine->increment;
     const uint32_t early_start = METRONOME_MINUTE_SAMPLES - match * engine->increment;
     const uint32_t early_on_start = METRONOME_MINUTE_SAMPLES - on_time * engine->increment;
+    const uint32_t window_reach = match + (uint32_t)(offset_frames < 0 ? -offset_frames : offset_frames);
+    const uint32_t prior_frames = engine->active_frames < window_reach ? (uint32_t)engine->active_frames : window_reach;
 
     uint32_t active_frames = 0, rendered = 0;
     while (frames--)
@@ -417,29 +451,69 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             engine->phase >= METRONOME_MINUTE_SAMPLES;
         if (first_practice_frame)
             practice_prime(analysis, codec_input ? PRACTICE_START_CELLS : PRACTICE_REFRACTORY_CELLS);
-        if (attacks && (!engine->lead_in_left || first_practice_frame))
+        if (attacks && (!engine->lead_in_left || first_practice_frame) &&
+            (!stage || cal->data.state == METRONOME_CAL_COLLECTING))
         {
             uint8_t onset = 0, level = 0;
+            PracticeEnvelope cell = {0};
             const uint8_t valid = codec_input && !analysis->recovery;
             if (codec_input)
             {
                 /* Built-in guitar path uses the even/left codec slot. */
-                onset = practice_detect(&analysis->detector, codec_input[0], &level);
+                onset = practice_detect_envelope(&analysis->detector, codec_input[0], &level,
+                                                 mode == METRONOME_ANALYSIS_PALM ? &cell : 0);
                 if (analysis->recovery)
                     --analysis->recovery;
             }
-            if (mode == METRONOME_ANALYSIS_PICKING)
+            if (picking)
             {
-                const uint32_t phase = engine->phase;
+                /* Shift only the matching windows. The clock, click, bar
+                 * cursor and count-in always use the physical phase below. */
+                const int32_t minute = METRONOME_MINUTE_SAMPLES;
+                int32_t phase = (int32_t)engine->phase;
+                if (phase >= minute)
+                    phase -= minute;
+                phase -= offset_phase; /* Bounded to at most one pulse at the fastest grid. */
+                if (phase < 0)
+                    phase += minute;
+                else if (phase >= minute)
+                    phase -= minute;
                 uint8_t timing = METRONOME_ATTACK_NONE;
-                if (phase >= early_start)
-                    timing = phase >= early_on_start ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_EARLY;
-                else if (phase < late_end)
-                    timing = phase < late_on_end ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_LATE;
+                const uint8_t early = (uint32_t)phase >= early_start;
+                if (early)
+                    timing = (uint32_t)phase >= early_on_start ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_EARLY;
+                else if ((uint32_t)phase < late_end)
+                    timing = (uint32_t)phase < late_on_end ? METRONOME_ATTACK_ON_TIME : METRONOME_ATTACK_LATE;
+                /* Test the unshifted pulse, not its window center. Bound the
+                 * frame counts before converting to phase units, including
+                 * the current frame at the start but excluding the deadline. */
+                const uint32_t age = prior_frames + active_frames, left = engine->practice_left;
+                if (timing && (age < window_reach || (left && left <= window_reach)))
+                {
+                    const int32_t distance = (early ? minute : 0) - phase - offset_phase;
+                    if ((age < window_reach && distance <= -(int32_t)((age + 1u) * engine->increment)) ||
+                        (left && left <= window_reach && distance > (int32_t)((left - 1u) * engine->increment)))
+                        timing = METRONOME_ATTACK_NONE;
+                }
                 practice_score(analysis, timing, valid, onset);
+            }
+            else if (stage == METRONOME_CAL_PICKING)
+                practice_cal_pick_frame(cal, engine->phase, METRONOME_MINUTE_SAMPLES, engine->increment, valid, onset);
+            else if (mode == METRONOME_ANALYSIS_PALM)
+            {
+                uint8_t ratio;
+                if (valid && practice_palm_cell(&engine->palm, cell, onset, palm_spacing, &ratio))
+                {
+                    if (stage)
+                        practice_cal_palm_add(cal, stage, ratio);
+                    else
+                        engine->palm.latest = practice_palm_class(ratio, settings->palm_muted_max, settings->palm_open_min);
+                }
             }
             else if (valid && level)
                 practice_append_level(&analysis->data, level);
+            if (stage && cal->data.state == METRONOME_CAL_COLLECTING && --cal->left == 0)
+                cal->data.state = METRONOME_CAL_REJECTED;
         }
         /* Skip lead-in PCM too; if the boundary falls inside this callback
          * the detector must start at the corresponding current sample. */
@@ -455,7 +529,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         ++rendered;
         /* The first frame at the first practice downbeat counts; lead-in
          * frames do not. The first frame at the deadline is not generated. */
-        if (!engine->lead_in_left)
+        if (!engine->lead_in_left && !stage)
         {
             ++active_frames;
             /* Count on the last frame of the bar, even if Stop or the
@@ -488,7 +562,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             else
                 analysis->data.signal = 0;
         }
-        else
+        else if (!stage && mode != METRONOME_ANALYSIS_PALM)
             analysis->data.signal = analysis->detector.signal_hold != 0;
     }
     if (!engine->lease_samples && !engine->terminal)
@@ -535,8 +609,15 @@ static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine
             snapshot.data.bpm = engine->bpm;
             if (engine->command.settings.analysis == METRONOME_ANALYSIS_BENDS)
                 snapshot.data.bend = engine->bend.data;
-            else if (engine->command.settings.analysis)
-                snapshot.data.analysis = engine->analysis.data;
+            else if (!engine->lead_in_left)
+            {
+                if (engine->command.settings.calibration)
+                    snapshot.data.calibration = engine->calibration.data;
+                else if (engine->command.settings.analysis == METRONOME_ANALYSIS_PALM)
+                    snapshot.data.palm = engine->palm.latest;
+                else if (metronome_uses_attacks(engine->command.settings.analysis))
+                    snapshot.data.analysis = engine->analysis.data;
+            }
             snapshot.data.remaining_seconds = (engine->practice_left + METRONOME_SAMPLE_RATE - 1u) /
                                               METRONOME_SAMPLE_RATE;
             if (engine->lead_in_left)
