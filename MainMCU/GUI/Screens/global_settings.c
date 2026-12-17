@@ -75,13 +75,15 @@ static MetronomeProfile metronomeProfiles[PRACTICE_TILE_COUNT] = {
 	[PRACTICE_EXERCISES] = {.bpm = 120, .meter = 1, .accent = 1},
 	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}},
+	[PRACTICE_DYNAMICS] = {.bpm = 120, .meter = 1, .accent = 1, .analysis = METRONOME_ANALYSIS_DYNAMICS}
 };
 static uint8_t metronomeMode;
 
 static int PracticeTileAvailable(int tile)
 {
 	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS ||
-		tile == PRACTICE_PICKING_COACH || tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK;
+		tile == PRACTICE_PICKING_COACH || tile == PRACTICE_EXERCISES || tile == PRACTICE_SILENT_CLICK ||
+		tile == PRACTICE_DYNAMICS;
 }
 
 /* A picker choice updates only the draft until Apply (for training fields). */
@@ -824,6 +826,38 @@ static void DrawPickingAnalysis(const MetronomeStrings *s, const MetronomeAnalys
 	}
 }
 
+static void DrawDynamicsAnalysis(const MetronomeStrings *s, const MetronomeTelemetry *data, uint8_t linkError)
+{
+	const MetronomeAnalysisTelemetry *attack = &data->analysis;
+	const int top = 33, bottom = 79;
+	GUI_RECT title = {0, 6, METRO_SPLIT_W - 1, 26};
+	GUI_RECT max = {5, 28, 37, 46}, min = {5, 66, 37, 84};
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(s->attackIntensity, &title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_DispStringInRect("127", &max, GUI_TA_RIGHT | GUI_TA_VCENTER);
+	GUI_DispStringInRect("0", &min, GUI_TA_RIGHT | GUI_TA_VCENTER);
+	for (unsigned int i = 0; i < METRONOME_ATTACK_HISTORY; ++i)
+	{
+		int x = 43 + 39 * i;
+		GUI_SetColor(METRO_DOT_FRAME);
+		GUI_DrawRect(x, top, x + 32, bottom);
+		if (i < attack->count)
+		{
+			/* Oldest first, mapping amplitudes 1..127 to 1..45 pixels. */
+			int height = 1 + (attack->levels[i] - 1) * (bottom - top - 2) / (METRONOME_ATTACK_LEVEL_MAX - 1);
+			GUI_SetColor(METRO_TEAL);
+			GUI_FillRect(x + 2, bottom - height, x + 30, bottom - 1);
+		}
+	}
+	if (DynamicsShowWaiting(data, linkError))
+	{
+		GUI_RECT status = {0, 83, METRO_SPLIT_W - 1, 106};
+		GUI_SetColor(METRO_MUTED);
+		GUI_DispStringInRect(s->attackWaiting[data->analysis.signal != 0], &status, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	}
+}
+
 static void MetronomeAnalysisCallback(WM_MESSAGE *message)
 {
 	if (message->MsgId != WM_PAINT)
@@ -835,7 +869,10 @@ static void MetronomeAnalysisCallback(WM_MESSAGE *message)
 	const MetronomeStrings *s = MetronomeText();
 	uint8_t pen = GUI_SetPenSize(1);
 	DrawMetronomeMonitorCard(METRO_SPLIT_W);
-	DrawPickingAnalysis(s, &metronomeLive.analysis);
+	if (metronomeProfiles[metronomeMode].analysis == METRONOME_ANALYSIS_PICKING)
+		DrawPickingAnalysis(s, &metronomeLive.analysis);
+	else
+		DrawDynamicsAnalysis(s, &metronomeLive, metronomeLinkError);
 	GUI_SetPenSize(pen);
 }
 
