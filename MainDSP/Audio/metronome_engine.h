@@ -306,7 +306,8 @@ static inline int32_t metronome_next_sample(MetronomeEngine *engine)
     }
     engine->oscillator += engine->oscillator_step;
 
-    /* At most 128 * 512 * 4 = 262144 (about -30 dBFS) before master volume. */
+    /* At most 128 * 512 * 4 at the reference level (~-30 dBFS). The
+     * per-mode gain is applied after synthesis, with a saturating mix. */
     return wave * (int32_t)gain * 2;
 }
 
@@ -401,7 +402,12 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     uint32_t active_frames = 0, rendered = 0;
     while (frames--)
     {
-        if (attacks)
+        const uint8_t first_practice_frame = attacks && engine->lead_in_left == 1 &&
+            !engine->next_pulse && engine->position != METRONOME_POSITION_INVALID &&
+            engine->phase >= METRONOME_MINUTE_SAMPLES;
+        if (first_practice_frame)
+            practice_prime(analysis, codec_input ? PRACTICE_START_CELLS : PRACTICE_REFRACTORY_CELLS);
+        if (attacks && (!engine->lead_in_left || first_practice_frame))
         {
             uint8_t onset = 0, level = 0;
             const uint8_t valid = codec_input && !analysis->recovery;
@@ -409,7 +415,6 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             {
                 /* Built-in guitar path uses the even/left codec slot. */
                 onset = practice_detect(&analysis->detector, codec_input[0], &level);
-                codec_input += 2;
                 if (analysis->recovery)
                     --analysis->recovery;
             }
@@ -426,6 +431,10 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             else if (valid && level)
                 practice_append_level(&analysis->data, level);
         }
+        /* Skip lead-in PCM too; if the boundary falls inside this callback
+         * the detector must start at the corresponding current sample. */
+        if (attacks && codec_input)
+            codec_input += 2;
         int32_t tick = metronome_next_sample(engine) * scale;
         if (!muted && tick != 0)
         {

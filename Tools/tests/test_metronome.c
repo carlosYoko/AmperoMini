@@ -291,9 +291,9 @@ static void test_training_wire(void)
     volatile uint8_t reply[METRONOME_REPLY_BYTES];
     /* The payload byte layout is fixed and independent of C struct padding. */
     const uint8_t request_bytes[METRONOME_REQUEST_BYTES] =
-        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 6, 0, 0, 0, 0};
+        {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 7, 0, 0, 0, 0};
     const uint8_t reply_bytes[METRONOME_REPLY_BYTES] =
-        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 6, [47] = 2, [48] = 1};
+        {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 7, [47] = 2, [48] = 1};
     metronome_encode_request(request, &settings, 1, 0x12b5);
     for (unsigned int i = 0; i < sizeof(request); ++i)
         assert(request[i] == request_bytes[i]);
@@ -1273,7 +1273,7 @@ static void test_live_volume(void)
     wire[26] = METRONOME_VOLUME_COUNT;
     assert(!metronome_decode_request(wire, &decoded, &restart, &token));
     wire[26] = 0;
-    wire[16] = 5;
+    wire[16] = 6;
     assert(!metronome_decode_request(wire, &decoded, &restart, &token));
 
     /* A timed end is distinct from Stop/expiry. A muted cue advances and
@@ -1288,6 +1288,72 @@ static void test_live_volume(void)
     commands[0] = metronome_publish(commands[0], &settings, 0);
     metronome_mix(engine, &commands[0], out[0], FRAMES, 0);
     assert(!engine->cue_left && memcmp(out[0], (int32_t[FRAMES * 2u]){0}, sizeof(out[0])) == 0);
+}
+
+static void test_attack_count_in(void)
+{
+    const uint8_t modes[] = {METRONOME_ANALYSIS_PICKING, METRONOME_ANALYSIS_DYNAMICS};
+    const uint32_t beat = METRONOME_SAMPLE_RATE / 2u, bar = 4u * beat;
+    for (unsigned int i = 0; i < sizeof(modes); ++i)
+    {
+        PracticeRun run = {0};
+        MetronomeSettings settings = {.config = metronome_pack_config(120, 0, 1, 1, 0, 1),
+            .training = {.duration_minutes = 1, .lead_in = 1}, .analysis = modes[i], .volume = 4};
+        uint8_t wire[METRONOME_REQUEST_BYTES], restart;
+        uint16_t token;
+        MetronomeSettings decoded;
+        metronome_encode_request(wire, &settings, 1, 123);
+        assert(metronome_decode_request(wire, &decoded, &restart, &token) && restart && token == 123);
+        assert(decoded.training.lead_in == 1 && decoded.volume == 4);
+        run.command = metronome_publish(run.command, &settings, 1);
+        int32_t out[FRAMES * 2u] = {0};
+        metronome_mix(&run.engine, &run.command, out, FRAMES, 0);
+        run.frame = FRAMES;
+        assert(out[4] != 0 && out[4] == out[5]); /* The preparatory click is audible. */
+        practice_until(&run, beat);
+        practice_feed(&run, 1300, 650000, 1); /* Ignore a strong attack during count-in. */
+        practice_until(&run, bar - 17u);
+        MetronomeTelemetry data = practice_poll(&run, 124);
+        assert(data.state == METRONOME_LEAD_IN && data.lead_in_bar == 1 && data.remaining_seconds == 60);
+        assert(!data.take.frames && !data.take.bars && !data.analysis.signal);
+        assert(!run.engine.analysis.data.hits && !run.engine.analysis.data.missed && !run.engine.analysis.data.extra);
+        assert(!run.engine.analysis.data.count && !run.engine.analysis.detector.background);
+        const MetronomeSnapshot snapshot = metronome_snapshot(&run.engine);
+        MetronomeSettings stopped = settings;
+        stopped.config &= ~METRONOME_ENABLED;
+        const MetronomeTelemetry empty = metronome_no_telemetry(0);
+        const MetronomeTelemetry final_in_count = metronome_stop_telemetry(&snapshot, &run.command, &stopped, &empty);
+        assert(final_in_count.take.state == METRONOME_TAKE_CLOSED && !final_in_count.take.frames);
+        assert(metronome_valid_telemetry(&stopped, &final_in_count));
+
+        /* One callback straddles the downbeat. Put loud input only in the
+         * count-in portion to detect accidentally analysing the old PCM. */
+        int32_t mixed[FRAMES * 2u] = {0}, in[FRAMES * 2u] = {0};
+        for (unsigned int frame = 0; frame < 17u; ++frame)
+            in[2u * frame] = 650000;
+        metronome_process_block(&run.engine, &run.command, mixed, in, FRAMES, 0);
+        run.frame += FRAMES;
+        data = practice_poll(&run, 125);
+        assert(data.state == METRONOME_PRACTICE && data.position == 0 && data.take.frames == FRAMES - 17u);
+        assert(data.remaining_seconds == 60 && !data.analysis.signal);
+        assert(!run.engine.analysis.detector.sum && run.engine.analysis.recovery ==
+            PRACTICE_START_CELLS * PRACTICE_CELL_SAMPLES - (FRAMES - 17u));
+        practice_until(&run, bar + beat);
+        practice_feed(&run, 950, 650000, 1);
+        data = practice_poll(&run, 126);
+        assert(!data.analysis.missed && !data.analysis.extra);
+        if (modes[i] == METRONOME_ANALYSIS_PICKING)
+            assert(data.analysis.hits == 1 && data.analysis.timing == METRONOME_ATTACK_ON_TIME);
+        else
+            assert(data.analysis.count == 1 && data.analysis.levels[0]);
+
+        settings.analysis = METRONOME_ANALYSIS_BENDS;
+        assert(!metronome_valid_request(&settings, 1));
+        settings.analysis = modes[i];
+        settings.training.mode = METRONOME_RAMP_MEASURES;
+        settings.training.step = settings.training.interval = 1;
+        assert(!metronome_valid_request(&settings, 1));
+    }
 }
 
 int main(void)
@@ -1326,6 +1392,7 @@ int main(void)
     test_statistics_wire();
     test_mode_timer_and_cue();
     test_live_volume();
+    test_attack_count_in();
     puts("metronome, practice analysis, statistics and protocol tests passed");
     return 0;
 }

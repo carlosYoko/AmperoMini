@@ -20,7 +20,8 @@
 
 #define METRONOME_SUBDIVISION_COUNT 4u /* quarter, eighth, triplet, sixteenth */
 #define METRONOME_METER_COUNT 3u       /* 3/4, 4/4, 6/4 (quarter beats) */
-#define METRONOME_VOLUME_COUNT 3u     /* Original, +6 dB, +12 dB before master. */
+#define METRONOME_VOLUME_COUNT 5u     /* 0 to +24 dB in ~6 dB steps before master. */
+#define METRONOME_VOLUME_DEFAULT 2u   /* +12 dB relative to the original click. */
 #define METRONOME_SOUND_COUNT 3u       /* Click, Wood, Beep */
 
 /* The byte after ACK is the zero-based pulse within the bar, or no position yet.
@@ -313,7 +314,8 @@ static inline uint8_t metronome_valid_request(const MetronomeSettings *settings,
            metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_BENDS &&
            settings->volume < METRONOME_VOLUME_COUNT &&
            (!settings->analysis || (settings->pattern.mode == METRONOME_PATTERN_CONTINUOUS &&
-                                    !metronome_has_ramp_or_lead(&settings->training))) &&
+                                    settings->training.mode == METRONOME_RAMP_NONE &&
+                                    (settings->analysis != METRONOME_ANALYSIS_BENDS || !settings->training.lead_in))) &&
            restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
 }
 
@@ -413,7 +415,7 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 6u
+#define METRONOME_WIRE_VERSION 7u
 #define METRONOME_REQUEST_BYTES 27u
 #define METRONOME_REPLY_BYTES 64u
 #define METRONOME_BEND_WIRE_BIAS 8192 /* Signed cents, offset binary; zero cents = 8192. */
