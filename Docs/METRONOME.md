@@ -15,7 +15,7 @@ The seven click modes share the same metronome controls and start stopped. Bend 
 | **Subdivision** | Choose Quarter, Eighth, Triplet, or Sixteenth (1, 2, 3, or 4 pulses per beat). |
 | **Sound** | Choose Click, Wood, or Beep. |
 | **First Beat Accent** | Choose Off or On · Bell. With the accent on, a fixed, short Bell replaces the first pulse of each bar. The selected sound plays on all other pulses, including subdivisions of the first beat. |
-| **Training** | In Metronome and Speed Trainer, edit the ramp, duration and lead-in. |
+| **Training** | In Speed Trainer only, edit the ramp, duration and lead-in. Metronome has no ramp controls. |
 | **Timer** | Set **1–60 practice minutes** or **Unlimited**, independently in each of the eight practice modes. While running, the button shows time left, or elapsed active time when unlimited. |
 | **Volume** | Cycle through the original level, **+6 dB**, and **+12 dB** without restarting the current take. In Bends this affects the completion cue only. |
 | **Statistics / Info** | Open a mode's summary or its one-sentence help without starting or interrupting practice. |
@@ -33,7 +33,7 @@ The click is mixed into both physical output channels under the master volume. A
 
 ## Training / Entrenamiento
 
-**Metronome** and **Speed Trainer** have the **Training** editor. Speed Trainer’s default ramp is **+3 BPM every 4 completed practice bars**, capped at **250 BPM**. Duration defaults to **Unlimited** in all modes; Speed Trainer also defaults to no lead-in. Duration and lead-in work independently of the ramp.
+**Speed Trainer** has the **Training** editor, including the ramp previously also offered in Metronome. Its default ramp is **+3 BPM every 4 completed practice bars**, capped at **250 BPM**. Duration defaults to **Unlimited** in all modes; Speed Trainer also defaults to no lead-in. Duration and lead-in work independently of the ramp.
 
 | Setting | Range and behavior |
 | --- | --- |
@@ -134,7 +134,7 @@ The full native C suite passed with GCC 14 and UBSan. Both cores compiled and li
 ## On-device checks still needed
 
 - Open Practice Lab in Spanish, English, and a third language (English fallback). Verify all nine tiles open the matching screen, with legible labels in every theme. In the eight practice modes, check Start/Stop and selectors (plus Training where applicable). Check selection highlighting, Cancel, and no tap-through.
-- On a fresh boot, confirm **Metronome** has no ramp by default and **Speed Trainer** increases by 3 BPM on the downbeat after four practice bars without exceeding 250 BPM. Set different selections in all eight practice modes (including the bend target, and duration/lead-in where applicable). Switch between them and leave/re-enter Global; each mode should retain only its own selections, remain stopped on entry, and reset on power cycle.
+- On a fresh boot, confirm **Metronome** has no Training editor and **Speed Trainer** increases by 3 BPM on the downbeat after four practice bars without exceeding 250 BPM. Set different selections in all eight practice modes (including the bend target, and duration/lead-in where applicable). Switch between them and leave/re-enter Global; each mode should retain only its own selections, remain stopped on entry, and reset on power cycle.
 - In Speed Bursts, count the click and rest pulses at different subdivisions; check that the phase and counters agree by ear and that the rate and duration update. For example, 120 BPM with four pulses per beat and a four-pulse burst gives 8.0 notes/s and 500 ms.
 - In Silent Click, count the four audible and four silent bars at more than one meter and subdivision. Watch the indicators advance in silence and listen for the first click to land on beat one (with the bell when enabled). Repeat with output mute.
 - In Exercises, check alignment and legibility of all three six-string tabs. Switch exercise while playing and verify continuous accompaniment; change tempo or subdivision and verify the restarted click. Confirm there is no scoring or analysis.

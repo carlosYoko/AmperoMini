@@ -1543,7 +1543,7 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
 
 		InitPracticeFooter(message->hWin);
-		if (metronomeMode != PRACTICE_METRONOME && metronomeMode != PRACTICE_SPEED_TRAINER)
+		if (metronomeMode != PRACTICE_SPEED_TRAINER)
 			WM_HideWindow(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_TRAINING));
 		if (metronomeMode == PRACTICE_EXERCISES)
 		{
