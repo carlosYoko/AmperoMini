@@ -5,6 +5,7 @@
 
 #include "app.h"
 #include "lpspi1_dma_slave.h"
+#include "../../Components/Metronome/metronome_config.h"
 
 sys_param_struct _param;
 
@@ -129,6 +130,7 @@ void MIDI_write_data(uint32_t addr, __IO uint8_t *rec_data, __IO uint8_t *send_d
         case ADDR_SET_ALGOR_SEQUENCE:
         case ADDR_SET_CAB_ISOLATE:
         case ADDR_SET_DRUM_BPM:
+        case ADDR_SET_METRONOME:
         case ADDR_SET_DRUMLOOP_SYNC:
         case ADDR_SET_GLOBAL_EQ:
         case ADDR_SET_PAL_POSITION:
@@ -590,6 +592,7 @@ void MIDI_write_msg(uint32_t addr, __IO uint8_t *data, uint16_t size)
 void MIDI_parse(void)
 {
     uint8_t cmd = 0;
+    uint8_t ack = 1;
     uint32_t addr = 0;
     uint16_t size = 0;
     uint16_t check = 0;
@@ -628,7 +631,10 @@ void MIDI_parse(void)
     size = (uint16_t)MIDI_rec.buff[13] & 0x0000000f;   
     size |= ((uint16_t)MIDI_rec.buff[14] << 4) & 0x000000f0;   
     size |= ((uint16_t)MIDI_rec.buff[15] << 8) & 0x00000f00;   
-    size |= ((uint16_t)MIDI_rec.buff[16] << 12) & 0x0000f000;   
+    size |= ((uint16_t)MIDI_rec.buff[16] << 12) & 0x0000f000;
+
+    if (addr == ADDR_SET_METRONOME && (cmd != MIDI_REQUEST_DATA || MIDI_PACK_SIZE(size) != MIDI_BUFF_MAX))
+        goto _FAIL;
 
     for(int i = 0 ; i < (MIDI_PACK_SIZE(size) - MIDI_TAIL_SIZE) ; i++)
     {
@@ -651,8 +657,26 @@ void MIDI_parse(void)
     MIDI_rec.counter = 0;  
     MIDI_rec.timeout = 0;  
 
+    /* Publish before acknowledging, rather than queueing an unvalidated setter. */
+    if (addr == ADDR_SET_METRONOME)
+    {
+        uint16_t config = 0;
+        for (unsigned int i = 0; i < 4u; ++i)
+        {
+            uint8_t nibble = MIDI_rec.buff[MIDI_HEAD_SIZE + i];
+            if (nibble > 0x0fu)
+            {
+                ack = 0;
+                break;
+            }
+            config |= (uint16_t)((uint16_t)nibble << (4u * i));
+        }
+        if (ack)
+            ack = metronome_set_config(config);
+    }
+
     memset((void*)MIDI_send.buff, 0, MIDI_BUFF_MAX);
-    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, 1);
+    MIDI_write_data(addr, MIDI_rec.buff, MIDI_send.buff, ack);
 
     MIDI_send.timeout= 500*100;
 
@@ -662,7 +686,8 @@ void MIDI_parse(void)
 		goto _FAIL;
 	}
 
-    MIDI_write_msg(addr, &MIDI_rec.buff[MIDI_HEAD_SIZE], size); 
+    if (addr != ADDR_SET_METRONOME)
+        MIDI_write_msg(addr, &MIDI_rec.buff[MIDI_HEAD_SIZE], size);
     return;
 
 _FAIL:

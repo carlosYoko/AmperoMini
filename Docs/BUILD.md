@@ -48,4 +48,6 @@ Ambos núcleos compilaron y enlazaron, y pasaron los tres tests del empaquetador
 
 - `B2.2.9` (`adcc0e0`): el usuario confirmó en la pedalera que funciona el audio, se puede apagar y encender el CAB desde la pantalla y `Global → Metronome → Back` funciona. El panel está vacío: todavía no genera clic. Esta prueba fue directamente con `B2.2.9`; no se instaló `B2.2.8` por separado.
 
+Para el nuevo metrónomo, consulta los [controles y la prueba del motor de audio](METRONOME.md).
+
 Antes de distribuir un binario: conservar la [licencia no comercial de Hotone](../LICENSE) y los avisos aplicables, identificar cambios y facilitar la fuente correspondiente. Verificar los términos de redistribución aplicables a las bibliotecas enlazadas; en particular, el aviso de emWin 5.38 remite a términos de NXP y no basta por sí solo para confirmar que este binario se pueda redistribuir.

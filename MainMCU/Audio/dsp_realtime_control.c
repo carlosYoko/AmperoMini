@@ -6,6 +6,7 @@
 #include "dsp_realtime_control.h"
 #include "fsl_edma.h"
 #include "fsl_lpspi_cmsis.h"
+#include "../../Components/Metronome/metronome_config.h"
 
 #define ADSP_RST_SET()	    GPIO_PinWrite(ADSP_RST_PORT, ADSP_RST_PIN, 1U)
 #define ADSP_RST_CLEAN()    GPIO_PinWrite(ADSP_RST_PORT, ADSP_RST_PIN, 0U)
@@ -2300,6 +2301,26 @@ uint8_t ADSP_SetDrumBPM(uint16_t bpm)
         return ack;
     }
     return ack;
+}
+
+uint8_t ADSP_SetMetronome(uint16_t config)
+{
+    memset(SPI_SendPack, 0, SPI_BUFF_LEN);
+    memset(SPI_RecPack, 0, SPI_BUFF_LEN);
+
+    for (unsigned int i = 0; i < 4u; ++i)
+        SPI_SendPack[MIDI_HEAD_SIZE + i] = (uint8_t)((config >> (4u * i)) & 0x0fu);
+
+    SPI_PackageData(SPI_SendPack, MIDI_REQUEST_DATA, ADDR_SET_METRONOME, SPI_BUFF_LEN);
+    if (SPI_SendData(SPI_SendPack, SPI_BUFF_LEN, 1))
+        return 0;
+
+    /* Read the driver status directly: SPI_StartRxData masks receive errors. */
+    if (ReceiveData(SPI_RecPack, SPI_BUFF_LEN, 1))
+        return 0;
+
+    return SPI_ParseData(SPI_RecPack, ADDR_SET_METRONOME, SPI_BUFF_LEN) &&
+           SPI_RecPack[MIDI_HEAD_SIZE] == 1;
 }
 
 uint8_t ADSP_SetGlobalEQ(uint16_t OFFON, uint16_t *Param)

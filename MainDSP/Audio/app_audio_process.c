@@ -6,7 +6,25 @@
 #include "app.h"
 
 #include "audio_pendsv.h"
+#include "metronome_engine.h"
 #include "spi_audio_master.h"
+
+#if METRONOME_SAMPLE_RATE != SAMP_FREQ_44_1KHZ
+#error Metronome sample rate must match the codec rate
+#endif
+
+/* One naturally aligned word written by the SPI handler and read by the audio ISR. */
+static volatile uint32_t metronome_publication;
+static MetronomeEngine metronome_engine;
+
+uint8_t metronome_set_config(uint16_t config)
+{
+    if (!metronome_valid_config(config))
+        return 0;
+
+    metronome_publication = ((metronome_publication + 0x10000u) & 0xffff0000u) | config;
+    return 1;
+}
 
 __IO int audio_ready_flag = 0;
 
@@ -473,6 +491,12 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     }
     drum_process(audio_send_buff1);
 
+    /* Codec only: the wet/USB/looper buffers are not touched by the click. */
+    metronome_mix(&metronome_engine, metronome_publication, audio_send_buff1, AUDIO_HALF_FRAME_LEN,
+                  _param.work_state == WORK_STATE_MUTE || _param.global_vol == 0 ||
+                  _param.output_gradual_step == GRADUAL_STEP_PRE_MUTE ||
+                  _param.output_gradual_step == GRADUAL_STEP_MUTE ||
+                  _param.output_gradual_step == GRADUAL_STEP_POST_MUTE);
     volume_control_float(audio_send_buff1, &old_global_vol, pow2_5[_param.global_vol]);
 
     if(i2s_rec_cont==0)

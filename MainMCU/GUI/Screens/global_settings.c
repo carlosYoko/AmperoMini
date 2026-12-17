@@ -5,6 +5,8 @@
 
 #include "global_settings.h"
 #include "WM.h"
+#include "dsp_realtime_control.h"
+#include "../../../Components/Metronome/metronome_config.h"
 
 static uint8_t is_para_slide = 0;
 static GUI_RECT para_rect;
@@ -13,6 +15,19 @@ static WM_HWIN CreateGlobalWorkWindow(void);
 static WM_HWIN hWinGlobalWork;
 static WM_HWIN hWinMetronomePanel;
 static uint8_t metronomePanelRequested;
+static uint8_t metronomeToggleRequested;
+static uint8_t metronomePanelDirty;
+static uint8_t metronomeRunning;
+static uint8_t metronomeLinkError;
+static uint16_t metronomeConfigSent;
+static uint32_t metronomeLastSend;
+
+/* Session-only settings, independent of global/preset storage and drum tempo. */
+static uint8_t metronomeBpm = 120;
+static uint8_t metronomeSubdivision = 0;
+static uint8_t metronomeMeter = 1;
+static uint8_t metronomeAccent = 1;
+static uint8_t metronomeSound = 0;
 
 #define ID_WINDOW_0 (GUI_ID_USER + 0x00)
 #define ID_BUTTON_0 (GUI_ID_USER + 0x01)
@@ -40,6 +55,17 @@ static uint8_t metronomePanelRequested;
 #define ID_WINDOW_METRONOME (GUI_ID_USER + 0x1A)
 #define ID_BUTTON_METRONOME_BACK (GUI_ID_USER + 0x1B)
 #define ID_TEXT_METRONOME_TITLE (GUI_ID_USER + 0x1C)
+#define ID_TEXT_METRONOME_BPM (GUI_ID_USER + 0x1D)
+#define ID_TEXT_METRONOME_STATUS (GUI_ID_USER + 0x1E)
+#define ID_BUTTON_METRONOME_MINUS10 (GUI_ID_USER + 0x1F)
+#define ID_BUTTON_METRONOME_MINUS1 (GUI_ID_USER + 0x20)
+#define ID_BUTTON_METRONOME_PLUS1 (GUI_ID_USER + 0x21)
+#define ID_BUTTON_METRONOME_PLUS10 (GUI_ID_USER + 0x22)
+#define ID_BUTTON_METRONOME_SUBDIVISION (GUI_ID_USER + 0x23)
+#define ID_BUTTON_METRONOME_METER (GUI_ID_USER + 0x24)
+#define ID_BUTTON_METRONOME_SOUND (GUI_ID_USER + 0x25)
+#define ID_BUTTON_METRONOME_ACCENT (GUI_ID_USER + 0x26)
+#define ID_BUTTON_METRONOME_TOGGLE (GUI_ID_USER + 0x27)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -127,7 +153,47 @@ static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 	{WINDOW_CreateIndirect, "Metronome", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 0, 146, 80, 0, 0, 0},
 	{TEXT_CreateIndirect, "Metronome", ID_TEXT_METRONOME_TITLE, 270, 25, 260, 45, 0, 0, 0},
+	{BUTTON_CreateIndirect, "-10", ID_BUTTON_METRONOME_MINUS10, 40, 94, 120, 68, 0, 0, 0},
+	{BUTTON_CreateIndirect, "-1", ID_BUTTON_METRONOME_MINUS1, 175, 94, 120, 68, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_BPM, 300, 104, 200, 58, 0, 0, 0},
+	{BUTTON_CreateIndirect, "+1", ID_BUTTON_METRONOME_PLUS1, 505, 94, 120, 68, 0, 0, 0},
+	{BUTTON_CreateIndirect, "+10", ID_BUTTON_METRONOME_PLUS10, 640, 94, 120, 68, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SUBDIVISION, 40, 181, 345, 72, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_METER, 415, 181, 345, 72, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 40, 269, 345, 72, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 415, 269, 345, 72, 0, 0, 0},
+	{BUTTON_CreateIndirect, "Start", ID_BUTTON_METRONOME_TOGGLE, 285, 357, 230, 72, 0, 0, 0},
+	{TEXT_CreateIndirect, "", ID_TEXT_METRONOME_STATUS, 40, 436, 720, 38, 0, 0, 0},
 };
+
+static void RefreshMetronomePanel(WM_HWIN window)
+{
+	static const char *const notes[] = {"Note: Quarter", "Note: Eighth", "Note: Triplet", "Note: Sixteenth"};
+	static const char *const meters[] = {"Meter: 3/4", "Meter: 4/4", "Meter: 6/4"};
+	static const char *const sounds[] = {"Sound: Click", "Sound: Wood", "Sound: Beep"};
+	char bpm[8];
+
+	sprintf(bpm, "%u BPM", (unsigned int)metronomeBpm);
+	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_BPM), bpm);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_SUBDIVISION), notes[metronomeSubdivision]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_METER), meters[metronomeMeter]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_SOUND), sounds[metronomeSound]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_ACCENT), metronomeAccent ? "Accent: On" : "Accent: Off");
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TOGGLE), metronomeRunning ? "Stop" : "Start");
+	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_STATUS),
+		metronomeLinkError ? "DSP link error" : (metronomeRunning ? "Running" : "Stopped"));
+	metronomePanelDirty = 0;
+}
+
+static void AdjustMetronomeBpm(int step)
+{
+	int bpm = metronomeBpm + step;
+	if (bpm < METRONOME_BPM_MIN)
+		bpm = METRONOME_BPM_MIN;
+	if (bpm > METRONOME_BPM_MAX)
+		bpm = METRONOME_BPM_MAX;
+	metronomeBpm = (uint8_t)bpm;
+}
 
 static void MetronomePanelCallback(WM_MESSAGE *message)
 {
@@ -136,23 +202,67 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 	case WM_INIT_DIALOG:
 	{
 		WM_HWIN back = WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK);
-		WM_HWIN title = WM_GetDialogItem(message->hWin, ID_TEXT_METRONOME_TITLE);
 
 		WINDOW_SetBkColor(message->hWin, SetUserColor(COLOR_BK));
 		BUTTON_SetFont(back, &GUI_Fontmp100ENCNRegular34);
 		BUTTON_SetText(back, LoadString(STATIC_STR_BACK));
 		BUTTON_SetSkin(back, _DrawSkinFlex_TitleBTN);
-		TEXT_SetFont(title, &GUI_Fontmp100ENCNRegular34);
-		TEXT_SetTextColor(title, SetUserColor(COLOR_TEXT_LIGHT));
-		TEXT_SetTextAlign(title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		for (int id = ID_TEXT_METRONOME_TITLE; id <= ID_TEXT_METRONOME_STATUS; ++id)
+		{
+			WM_HWIN text = WM_GetDialogItem(message->hWin, id);
+			TEXT_SetFont(text, &GUI_Fontmp100ENCNRegular34);
+			TEXT_SetTextColor(text, SetUserColor(COLOR_TEXT_LIGHT));
+			TEXT_SetTextAlign(text, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		}
+		for (int id = ID_BUTTON_METRONOME_MINUS10; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
+		{
+			WM_HWIN button = WM_GetDialogItem(message->hWin, id);
+			BUTTON_SetFont(button, &GUI_Fontmp100ENCNRegular30);
+			BUTTON_SetSkin(button, _DrawSkinFlex_TitleBTN);
+		}
+		RefreshMetronomePanel(message->hWin);
 		break;
 	}
 	case WM_NOTIFY_PARENT:
-		if (WM_GetId(message->hWinSrc) == ID_BUTTON_METRONOME_BACK &&
-		    message->Data.v == WM_NOTIFICATION_RELEASED)
+		if (message->Data.v != WM_NOTIFICATION_RELEASED)
+			break;
+
+		switch (WM_GetId(message->hWinSrc))
 		{
+		case ID_BUTTON_METRONOME_BACK:
 			metronomePanelRequested = 0;
+			return;
+		case ID_BUTTON_METRONOME_TOGGLE:
+			metronomeToggleRequested = 1;
+			return;
+		case ID_BUTTON_METRONOME_MINUS10:
+			AdjustMetronomeBpm(-10);
+			break;
+		case ID_BUTTON_METRONOME_MINUS1:
+			AdjustMetronomeBpm(-1);
+			break;
+		case ID_BUTTON_METRONOME_PLUS1:
+			AdjustMetronomeBpm(1);
+			break;
+		case ID_BUTTON_METRONOME_PLUS10:
+			AdjustMetronomeBpm(10);
+			break;
+		case ID_BUTTON_METRONOME_SUBDIVISION:
+			metronomeSubdivision = (metronomeSubdivision + 1u) % METRONOME_SUBDIVISION_COUNT;
+			break;
+		case ID_BUTTON_METRONOME_METER:
+			metronomeMeter = (metronomeMeter + 1u) % METRONOME_METER_COUNT;
+			break;
+		case ID_BUTTON_METRONOME_SOUND:
+			metronomeSound = (metronomeSound + 1u) % METRONOME_SOUND_COUNT;
+			break;
+		case ID_BUTTON_METRONOME_ACCENT:
+			metronomeAccent ^= 1u;
+			break;
+		default:
+			return;
 		}
+		metronomePanelDirty = 1;
 		break;
 	default:
 		WM_DefaultProc(message);
@@ -160,8 +270,63 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 	}
 }
 
+static uint16_t MetronomeConfig(uint8_t enabled)
+{
+	return metronome_pack_config(metronomeBpm, metronomeSubdivision, metronomeMeter,
+		metronomeAccent, metronomeSound, enabled);
+}
+
+/* Control SPI is synchronous. Call only in the state loop or in deinit, never
+ * in a widget notification. If both attempts fail, the DSP lease expires.
+ */
+static uint8_t SendMetronomeStop(void)
+{
+	uint16_t config = MetronomeConfig(0);
+	metronomeRunning = 0;
+	return ADSP_SetMetronome(config) || ADSP_SetMetronome(config);
+}
+
+static void ServiceMetronomePanel(void)
+{
+	uint16_t config = MetronomeConfig(1);
+	uint8_t toggle = metronomeToggleRequested;
+	metronomeToggleRequested = 0;
+
+	if (toggle && metronomeRunning)
+	{
+		metronomeLinkError = !SendMetronomeStop();
+		metronomePanelDirty = 1;
+	}
+	else if (toggle || (metronomeRunning && (config != metronomeConfigSent ||
+		GetSysTime() - metronomeLastSend >= METRONOME_REFRESH_MS)))
+	{
+		if (ADSP_SetMetronome(config))
+		{
+			metronomePanelDirty |= !metronomeRunning;
+			metronomeRunning = 1;
+			metronomeLinkError = 0;
+			metronomeConfigSent = config;
+			metronomeLastSend = GetSysTime();
+		}
+		else
+		{
+			/* A missed ACK doesn't tell us whether the DSP heard Start. */
+			SendMetronomeStop();
+			metronomeLinkError = 1;
+			metronomePanelDirty = 1;
+		}
+	}
+
+	if (metronomePanelDirty)
+		RefreshMetronomePanel(hWinMetronomePanel);
+}
+
 static void CloseMetronomePanel(void)
 {
+	metronomeToggleRequested = 0;
+	if (metronomeRunning)
+		metronomeLinkError = !SendMetronomeStop();
+
 	if (hWinMetronomePanel)
 	{
 		GUI_EndDialog(hWinMetronomePanel, 0);
@@ -1689,6 +1854,10 @@ void GlobalWork1ms(void)
 	else if (!metronomePanelRequested)
 	{
 		CloseMetronomePanel();
+	}
+	else
+	{
+		ServiceMetronomePanel();
 	}
 }
 
