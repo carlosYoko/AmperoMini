@@ -13,23 +13,22 @@
 #error Metronome sample rate must match the codec rate
 #endif
 
-/* Naturally aligned words: SPI publishes the command, only the audio ISR
- * publishes the position. Read each in one load, with its matching stamp.
+/* The control parser and audio ISR exchange coherent mailbox snapshots.
+ * Mask interrupts only for the small reads/writes; never for audio rendering.
  */
-static volatile uint32_t metronome_publication;
-static volatile uint32_t metronome_pulse_status = METRONOME_POSITION_INVALID;
+static volatile MetronomeCommand metronome_publication;
+static volatile MetronomeSnapshot metronome_audio_status;
 static MetronomeEngine metronome_engine;
 
-uint8_t metronome_set_config(uint16_t config, uint8_t restart, uint8_t *position)
+/* Called by the control parser after validating the complete request. */
+void metronome_set_config(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data)
 {
-    if (!metronome_valid_config(config) || restart > 1 || (restart && !(config & METRONOME_ENABLED)))
-        return 0;
-
-    uint32_t previous = metronome_publication;
-    uint32_t requested = metronome_publish(previous, config, restart);
+    uint32_t primask = DisableGlobalIRQ();
+    MetronomeCommand requested = metronome_publish(metronome_publication, settings, restart);
+    MetronomeSnapshot snapshot = metronome_audio_status;
     metronome_publication = requested;
-    *position = metronome_ack_position(metronome_pulse_status, previous, requested);
-    return 1;
+    EnableGlobalIRQ(primask);
+    *data = metronome_ack_telemetry(&snapshot, &requested);
 }
 
 __IO int audio_ready_flag = 0;
@@ -498,7 +497,10 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     drum_process(audio_send_buff1);
 
     /* Codec only: the wet/USB/looper buffers are not touched by the click. */
-    metronome_mix(&metronome_engine, metronome_publication, audio_send_buff1, AUDIO_HALF_FRAME_LEN,
+    uint32_t primask = DisableGlobalIRQ();
+    MetronomeCommand command = metronome_publication;
+    EnableGlobalIRQ(primask);
+    metronome_mix(&metronome_engine, &command, audio_send_buff1, AUDIO_HALF_FRAME_LEN,
                   _param.work_state == WORK_STATE_MUTE || _param.global_vol == 0 ||
                   _param.output_gradual_step == GRADUAL_STEP_PRE_MUTE ||
                   _param.output_gradual_step == GRADUAL_STEP_MUTE ||
@@ -522,7 +524,10 @@ void I2S1_receive_ISR(int i2s_rec_cont)
     {             
         I2S_DMA_send_buff1[i] = audio_send_buff1[i];
     }
-    metronome_pulse_status = metronome_status(&metronome_engine);
+    MetronomeSnapshot snapshot = metronome_snapshot(&metronome_engine);
+    primask = DisableGlobalIRQ();
+    metronome_audio_status = snapshot;
+    EnableGlobalIRQ(primask);
 
     memcpy_words((void *)I2S_DMA_send_buff3, (void *)audio_send_buff3, AUDIO_FRAME_LEN);
 

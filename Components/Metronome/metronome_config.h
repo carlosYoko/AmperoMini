@@ -78,4 +78,215 @@ static inline uint8_t metronome_valid_position(uint16_t config, uint8_t position
             position < metronome_pulses_per_bar(config));
 }
 
+enum
+{
+    METRONOME_RAMP_NONE,
+    METRONOME_RAMP_MEASURES,
+    METRONOME_RAMP_MINUTES
+};
+
+#define METRONOME_RAMP_MEASURES_MAX 16u
+#define METRONOME_RAMP_MINUTES_MAX 5u
+#define METRONOME_RAMP_STEP_MAX 20u
+#define METRONOME_DURATION_MAX 60u /* Minutes; zero means unlimited. */
+#define METRONOME_LEAD_IN_MAX 4u
+
+typedef struct
+{
+    uint8_t mode;
+    uint8_t interval;
+    uint8_t step;
+    uint8_t max_bpm; /* Zero means the device maximum. Never slows the starting tempo. */
+    uint8_t duration_minutes;
+    uint8_t lead_in;
+} MetronomeTraining;
+
+typedef struct
+{
+    uint16_t config;
+    MetronomeTraining training;
+} MetronomeSettings;
+
+enum
+{
+    METRONOME_IDLE,
+    METRONOME_PENDING, /* The audio ISR has not acknowledged the current settings yet. */
+    METRONOME_LEAD_IN,
+    METRONOME_PRACTICE,
+    METRONOME_COMPLETE,
+    METRONOME_EXPIRED
+};
+
+typedef struct
+{
+    uint16_t remaining_seconds;
+    uint8_t position;
+    uint8_t state;
+    uint8_t bpm;
+    uint8_t lead_in_bar; /* One-based, nonzero only during lead-in. */
+} MetronomeTelemetry;
+
+static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
+{
+    return a->config == b->config && a->training.mode == b->training.mode &&
+           a->training.interval == b->training.interval && a->training.step == b->training.step &&
+           a->training.max_bpm == b->training.max_bpm &&
+           a->training.duration_minutes == b->training.duration_minutes && a->training.lead_in == b->training.lead_in;
+}
+
+static inline uint8_t metronome_has_training(const MetronomeTraining *training)
+{
+    return training->mode != METRONOME_RAMP_NONE || training->duration_minutes || training->lead_in;
+}
+
+static inline uint8_t metronome_valid_training(const MetronomeTraining *training)
+{
+    if (training->duration_minutes > METRONOME_DURATION_MAX || training->lead_in > METRONOME_LEAD_IN_MAX)
+        return 0;
+    if (training->mode == METRONOME_RAMP_NONE)
+        return !training->interval && !training->step && !training->max_bpm;
+    if (training->mode != METRONOME_RAMP_MEASURES && training->mode != METRONOME_RAMP_MINUTES)
+        return 0;
+    return training->interval >= 1u &&
+           training->interval <= (training->mode == METRONOME_RAMP_MEASURES ?
+                                  METRONOME_RAMP_MEASURES_MAX : METRONOME_RAMP_MINUTES_MAX) &&
+           training->step >= 1u && training->step <= METRONOME_RAMP_STEP_MAX &&
+           (!training->max_bpm || (training->max_bpm >= METRONOME_BPM_MIN && training->max_bpm <= METRONOME_BPM_MAX));
+}
+
+static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
+{
+    return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
+           restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
+}
+
+static inline MetronomeTelemetry metronome_no_telemetry(uint16_t config)
+{
+    MetronomeTelemetry empty = {0, METRONOME_POSITION_INVALID,
+                               (config & METRONOME_ENABLED) ? METRONOME_PENDING : METRONOME_IDLE, 0, 0};
+    return empty;
+}
+
+static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *settings, const MetronomeTelemetry *data)
+{
+    const MetronomeTraining *training = &settings->training;
+    if (!(settings->config & METRONOME_ENABLED) || data->state == METRONOME_PENDING)
+    {
+        return data->state == metronome_no_telemetry(settings->config).state &&
+               data->position == METRONOME_POSITION_INVALID && !data->bpm &&
+               !data->lead_in_bar && !data->remaining_seconds;
+    }
+    if (data->bpm < METRONOME_BPM_MIN || data->bpm > METRONOME_BPM_MAX ||
+        data->remaining_seconds > 60u * METRONOME_DURATION_MAX)
+        return 0;
+
+    /* Terminal telemetry can refer to the end of a run whose settings were
+     * edited while the completion/expiry was on its way back to the MCU. */
+    if (data->state == METRONOME_COMPLETE || data->state == METRONOME_EXPIRED)
+        return data->position == METRONOME_POSITION_INVALID && !data->lead_in_bar && !data->remaining_seconds;
+
+    if (!metronome_valid_position(settings->config, data->position) ||
+        data->position == METRONOME_POSITION_INVALID || data->remaining_seconds > 60u * training->duration_minutes)
+        return 0;
+    if (data->state == METRONOME_LEAD_IN)
+        return data->lead_in_bar >= 1u && data->lead_in_bar <= training->lead_in &&
+               data->bpm == metronome_bpm(settings->config) &&
+               data->remaining_seconds == 60u * training->duration_minutes;
+    const uint8_t base = metronome_bpm(settings->config);
+    uint8_t cap = training->max_bpm ? training->max_bpm : METRONOME_BPM_MAX;
+    if (training->mode == METRONOME_RAMP_NONE || cap < base)
+        cap = base;
+    return data->state == METRONOME_PRACTICE && !data->lead_in_bar &&
+           data->bpm >= base && data->bpm <= cap &&
+           (!training->duration_minutes || data->remaining_seconds > 0);
+}
+
+/* Payloads start after the existing 17-byte SPI header. Both sides use these
+ * helpers so the 96-byte envelope and its checksum remain unchanged. */
+#define METRONOME_WIRE_VERSION 1u
+#define METRONOME_REQUEST_BYTES 17u
+#define METRONOME_REPLY_BYTES 15u
+
+static inline void metronome_write_nibbles(volatile uint8_t *wire, unsigned int count, uint16_t value)
+{
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        wire[i] = (uint8_t)(value & 0x0fu);
+        value >>= 4;
+    }
+}
+
+static inline uint8_t metronome_read_nibbles(const volatile uint8_t *wire, unsigned int count, uint16_t *value)
+{
+    *value = 0;
+    for (unsigned int i = 0; i < count; ++i)
+    {
+        uint8_t nibble = wire[i];
+        if (nibble > 0x0fu)
+            return 0;
+        *value |= (uint16_t)((uint16_t)nibble << (4u * i));
+    }
+    return 1;
+}
+
+static inline void metronome_encode_request(volatile uint8_t *wire, const MetronomeSettings *settings,
+                                           uint8_t restart, uint16_t token)
+{
+    metronome_write_nibbles(wire, 4, settings->config);
+    wire[4] = restart;
+    wire[5] = settings->training.mode;
+    wire[6] = settings->training.interval;
+    wire[7] = settings->training.step;
+    metronome_write_nibbles(wire + 8, 2, settings->training.max_bpm);
+    wire[10] = settings->training.duration_minutes;
+    wire[11] = settings->training.lead_in;
+    metronome_write_nibbles(wire + 12, 4, token);
+    wire[16] = METRONOME_WIRE_VERSION;
+}
+
+static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, MetronomeSettings *settings,
+                                              uint8_t *restart, uint16_t *token)
+{
+    uint16_t max_bpm;
+    if (wire[16] != METRONOME_WIRE_VERSION || !metronome_read_nibbles(wire, 4, &settings->config) ||
+        !metronome_read_nibbles(wire + 8, 2, &max_bpm) || !metronome_read_nibbles(wire + 12, 4, token))
+        return 0;
+    *restart = wire[4];
+    settings->training.mode = wire[5];
+    settings->training.interval = wire[6];
+    settings->training.step = wire[7];
+    settings->training.max_bpm = (uint8_t)max_bpm;
+    settings->training.duration_minutes = wire[10];
+    settings->training.lead_in = wire[11];
+    return metronome_valid_request(settings, *restart);
+}
+
+static inline void metronome_encode_reply(volatile uint8_t *wire, uint8_t ack,
+                                         const MetronomeTelemetry *data, uint16_t token)
+{
+    wire[0] = ack;
+    wire[1] = data->position;
+    wire[2] = data->state;
+    metronome_write_nibbles(wire + 3, 2, data->bpm);
+    wire[5] = data->lead_in_bar;
+    metronome_write_nibbles(wire + 6, 4, data->remaining_seconds);
+    metronome_write_nibbles(wire + 10, 4, token);
+    wire[14] = METRONOME_WIRE_VERSION;
+}
+
+static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const MetronomeSettings *settings,
+                                            uint16_t token, MetronomeTelemetry *data)
+{
+    uint16_t bpm, echoed_token;
+    if (wire[0] != 1u || wire[14] != METRONOME_WIRE_VERSION ||
+        !metronome_read_nibbles(wire + 10, 4, &echoed_token) || echoed_token != token ||
+        !metronome_read_nibbles(wire + 3, 2, &bpm) || !metronome_read_nibbles(wire + 6, 4, &data->remaining_seconds))
+        return 0;
+    data->bpm = (uint8_t)bpm;
+    data->position = wire[1];
+    data->state = wire[2];
+    data->lead_in_bar = wire[5];
+    return metronome_valid_telemetry(settings, data);
+}
+
 #endif

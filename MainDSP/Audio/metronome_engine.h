@@ -8,15 +8,31 @@
 #define METRONOME_LEASE_SAMPLES ((METRONOME_SAMPLE_RATE * METRONOME_LEASE_MS) / 1000u)
 #define METRONOME_TICK_SAMPLES 512u
 #define METRONOME_PCM_LIMIT 8388500
-#define METRONOME_RENEW_MASK 0x00ff0000u
-#define METRONOME_RESTART_MASK 0xff000000u
-#define METRONOME_STAMP_MASK (METRONOME_RENEW_MASK | METRONOME_RESTART_MASK)
 
 typedef struct
 {
-    uint32_t publication;
+    MetronomeSettings settings;
+    uint32_t sequence; /* Every accepted packet renews the lease. */
+    uint32_t revision; /* Changes even for A/B/A edits between audio blocks. */
+    uint32_t start;    /* Only explicit Start can clear a terminal training state. */
+} MetronomeCommand;
+
+typedef struct
+{
+    uint32_t sequence;
+    uint32_t revision;
+    MetronomeTelemetry data;
+} MetronomeSnapshot;
+
+typedef struct
+{
+    MetronomeCommand command;
     uint32_t lease_samples;
     uint32_t phase;
+    uint32_t practice_left;
+    uint32_t timed_elapsed;
+    uint32_t timed_target;
+    uint32_t timed_interval;
     uint16_t increment;
     uint16_t remaining;
     uint16_t oscillator;
@@ -27,63 +43,117 @@ typedef struct
     uint8_t pulses_per_bar;
     uint8_t bell;
     uint8_t sound;
+    uint8_t bpm;
+    uint8_t cap;
+    uint8_t lead_in_left;
+    uint8_t measures_to_step;
+    uint8_t terminal;
 } MetronomeEngine;
 
 #define METRONOME_OSC_STEP(hz) (((hz) * 65536u + METRONOME_SAMPLE_RATE / 2u) / METRONOME_SAMPLE_RATE)
 
-/* A publication packs the config, an 8-bit renewal counter and an 8-bit restart
- * epoch. Even a stop/start or A/B/A edit between two ISR blocks restarts the bar.
- */
-static inline uint32_t metronome_publish(uint32_t previous, uint16_t config, uint8_t restart)
+static inline MetronomeCommand metronome_publish(MetronomeCommand previous, const MetronomeSettings *settings,
+                                                 uint8_t restart)
 {
-    uint32_t epoch = previous & METRONOME_RESTART_MASK;
-    if (restart || config != (uint16_t)previous)
-        epoch = (epoch + 0x01000000u) & METRONOME_RESTART_MASK;
-    return epoch | ((previous + 0x00010000u) & METRONOME_RENEW_MASK) | config;
+    ++previous.sequence;
+    if (restart || !metronome_same_settings(&previous.settings, settings))
+        ++previous.revision;
+    if (restart)
+        ++previous.start;
+    previous.settings = *settings;
+    return previous;
 }
 
-/* The ISR may not have consumed the new word yet. Accept the preceding stamp
- * only for an identical renewal, never for a start, stop or changed setting.
- */
-static inline uint8_t metronome_ack_position(uint32_t status, uint32_t previous, uint32_t requested)
+/* The ISR may not have consumed the command yet. Only accept the preceding
+ * sequence for an identical renewal; a different revision must never display
+ * an older bar, BPM or terminal state. Unsigned subtraction tolerates rollover. */
+static inline MetronomeTelemetry metronome_ack_telemetry(const MetronomeSnapshot *snapshot,
+                                                         const MetronomeCommand *requested)
 {
-    uint16_t config = (uint16_t)requested;
-    uint32_t stamp = status & METRONOME_STAMP_MASK;
-    uint8_t position = (uint8_t)status;
-
-    if (stamp != (requested & METRONOME_STAMP_MASK) &&
-        (((previous ^ requested) & ~METRONOME_RENEW_MASK) || stamp != (previous & METRONOME_STAMP_MASK)))
-        return METRONOME_POSITION_INVALID;
-    return metronome_valid_position(config, position) ? position : METRONOME_POSITION_INVALID;
+    uint16_t config = requested->settings.config;
+    if (!(config & METRONOME_ENABLED) || snapshot->revision != requested->revision ||
+        requested->sequence - snapshot->sequence > 1u)
+        return metronome_no_telemetry(config);
+    return snapshot->data;
 }
 
-static inline void metronome_receive(MetronomeEngine *engine, uint32_t publication)
+static inline void metronome_set_bpm(MetronomeEngine *engine, uint16_t config, uint8_t bpm)
+{
+    engine->bpm = bpm;
+    engine->increment = bpm * (metronome_subdivision(config) + 1u);
+}
+
+static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCommand *command)
 {
     static const uint16_t steps[] = {METRONOME_OSC_STEP(1950u), METRONOME_OSC_STEP(610u), METRONOME_OSC_STEP(1190u)};
-    uint16_t config = (uint16_t)publication;
+    const MetronomeTraining *training = &command->settings.training;
+    uint16_t config = command->settings.config;
 
-    if (publication == engine->publication)
+    if (command->sequence == engine->command.sequence)
         return;
+    if (command->start != engine->command.start)
+        engine->terminal = 0;
 
-    if (!(config & METRONOME_ENABLED))
+    if (!(config & METRONOME_ENABLED) || engine->terminal)
     {
         engine->lease_samples = 0;
     }
     else
     {
-        if (engine->lease_samples == 0 || ((publication ^ engine->publication) & ~METRONOME_RENEW_MASK))
+        if (engine->lease_samples == 0 || command->revision != engine->command.revision)
         {
-            engine->increment = metronome_bpm(config) * (metronome_subdivision(config) + 1u);
+            metronome_set_bpm(engine, config, metronome_bpm(config));
             engine->pulses_per_bar = metronome_pulses_per_bar(config);
             engine->phase = METRONOME_MINUTE_SAMPLES; /* Immediate downbeat on start or edit. */
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
             engine->sound = metronome_sound(config);
             engine->oscillator_step = steps[engine->sound];
+            engine->lead_in_left = training->lead_in;
+            engine->practice_left = training->duration_minutes * METRONOME_MINUTE_SAMPLES;
+            engine->cap = training->max_bpm ? training->max_bpm : METRONOME_BPM_MAX;
+            engine->measures_to_step = training->interval;
+            engine->timed_interval = training->interval * METRONOME_MINUTE_SAMPLES;
+            engine->timed_elapsed = 0;
+            engine->timed_target = training->mode == METRONOME_RAMP_MINUTES && engine->bpm < engine->cap ?
+                                   engine->timed_interval : 0;
         }
         engine->lease_samples = METRONOME_LEASE_SAMPLES;
     }
-    engine->publication = publication;
+    engine->command = *command;
+}
+
+static inline void metronome_finish_measure(MetronomeEngine *engine)
+{
+    const MetronomeTraining *training = &engine->command.settings.training;
+    uint8_t due = 0;
+
+    if (engine->lead_in_left)
+    {
+        --engine->lead_in_left;
+        return; /* First practice downbeat: no practice measure has finished. */
+    }
+    if (engine->bpm >= engine->cap)
+        return;
+    if (training->mode == METRONOME_RAMP_MEASURES && --engine->measures_to_step == 0)
+    {
+        engine->measures_to_step = training->interval;
+        due = 1;
+    }
+    else if (engine->timed_target && engine->timed_elapsed >= engine->timed_target)
+    {
+        /* Anchor to elapsed practice time, not the delayed downbeat. 210
+         * possible 1 BPM steps at up to 5 minutes fit in uint32_t samples. */
+        engine->timed_target += engine->timed_interval;
+        due = 1;
+    }
+    if (due)
+    {
+        unsigned int next = engine->bpm + training->step;
+        metronome_set_bpm(engine, engine->command.settings.config, next < engine->cap ? next : engine->cap);
+        if (engine->bpm == engine->cap)
+            engine->timed_target = 0;
+    }
 }
 
 static inline int32_t metronome_next_sample(MetronomeEngine *engine)
@@ -102,8 +172,10 @@ static inline int32_t metronome_next_sample(MetronomeEngine *engine)
     if (engine->phase >= METRONOME_MINUTE_SAMPLES)
     {
         engine->phase -= METRONOME_MINUTE_SAMPLES;
+        if (engine->next_pulse == 0 && engine->position != METRONOME_POSITION_INVALID)
+            metronome_finish_measure(engine);
         engine->position = engine->next_pulse;
-        engine->bell = engine->position == 0 && (engine->publication & METRONOME_ACCENT);
+        engine->bell = engine->position == 0 && (engine->command.settings.config & METRONOME_ACCENT);
         engine->remaining = METRONOME_TICK_SAMPLES;
         engine->oscillator = 0;
         engine->bell_partial = 0;
@@ -163,13 +235,16 @@ static inline int32_t metronome_mix_sample(int32_t sample, int32_t tick)
     return sample;
 }
 
-static inline void metronome_mix(MetronomeEngine *engine, uint32_t publication, int32_t *stereo,
+static inline void metronome_mix(MetronomeEngine *engine, const MetronomeCommand *command, int32_t *stereo,
                                   uint32_t frames, uint8_t muted)
 {
-    metronome_receive(engine, publication);
+    metronome_receive(engine, command);
     if (frames > engine->lease_samples)
         frames = engine->lease_samples;
+    if (!frames)
+        return;
     engine->lease_samples -= frames;
+    const uint8_t training = metronome_has_training(&engine->command.settings.training);
 
     while (frames--)
     {
@@ -180,16 +255,49 @@ static inline void metronome_mix(MetronomeEngine *engine, uint32_t publication, 
             stereo[1] = metronome_mix_sample(stereo[1], tick);
         }
         stereo += 2;
+        /* The first frame at the first practice downbeat counts; lead-in
+         * frames do not. The first frame at the deadline is not generated. */
+        if (training && !engine->lead_in_left)
+        {
+            if (engine->timed_target)
+                ++engine->timed_elapsed;
+            if (engine->practice_left && --engine->practice_left == 0)
+            {
+                engine->terminal = METRONOME_COMPLETE;
+                engine->lease_samples = 0;
+                break;
+            }
+        }
     }
+    if (training && !engine->lease_samples && !engine->terminal)
+        engine->terminal = METRONOME_EXPIRED;
 }
 
 /* Publish once per stereo block, after scheduling its samples. Do not expose
- * the pre-scheduled first pulse or the last pulse of a stopped/expired lease.
- */
-static inline uint32_t metronome_status(const MetronomeEngine *engine)
+ * the pre-scheduled first pulse or the last pulse of a stopped/expired lease. */
+static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine)
 {
-    return (engine->publication & METRONOME_STAMP_MASK) |
-           (engine->lease_samples ? engine->position : METRONOME_POSITION_INVALID);
+    uint16_t config = engine->command.settings.config;
+    MetronomeSnapshot snapshot = {engine->command.sequence, engine->command.revision, metronome_no_telemetry(config)};
+    if (config & METRONOME_ENABLED)
+    {
+        if (!engine->lease_samples)
+        {
+            snapshot.data.state = engine->terminal ? engine->terminal : METRONOME_EXPIRED;
+            snapshot.data.bpm = engine->bpm;
+        }
+        else if (engine->position != METRONOME_POSITION_INVALID)
+        {
+            snapshot.data.state = engine->lead_in_left ? METRONOME_LEAD_IN : METRONOME_PRACTICE;
+            snapshot.data.position = engine->position;
+            snapshot.data.bpm = engine->bpm;
+            snapshot.data.remaining_seconds = (engine->practice_left + METRONOME_SAMPLE_RATE - 1u) /
+                                              METRONOME_SAMPLE_RATE;
+            if (engine->lead_in_left)
+                snapshot.data.lead_in_bar = engine->command.settings.training.lead_in - engine->lead_in_left + 1u;
+        }
+    }
+    return snapshot;
 }
 
 #endif

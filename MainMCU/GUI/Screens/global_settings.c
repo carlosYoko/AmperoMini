@@ -6,7 +6,6 @@
 #include "global_settings.h"
 #include "WM.h"
 #include "dsp_realtime_control.h"
-#include "../../../Components/Metronome/metronome_config.h"
 
 static uint8_t is_para_slide = 0;
 static GUI_RECT para_rect;
@@ -15,7 +14,9 @@ static WM_HWIN CreateGlobalWorkWindow(void);
 static WM_HWIN hWinGlobalWork;
 static WM_HWIN hWinMetronomePanel;
 static WM_HWIN hWinMetronomeDots;
-static uint8_t metronomePosition = METRONOME_POSITION_INVALID;
+static WM_HWIN hWinMetronomeTraining;
+static WM_HWIN hWinMetronomePicker;
+static MetronomeTelemetry metronomeLive = {0, METRONOME_POSITION_INVALID, METRONOME_IDLE, 0, 0};
 static uint8_t metronomeDotBeats;
 static uint8_t metronomeDotSubdivisions;
 static uint8_t metronomeDotAccent;
@@ -24,8 +25,29 @@ static uint8_t metronomeToggleRequested;
 static uint8_t metronomePanelDirty;
 static uint8_t metronomeRunning;
 static uint8_t metronomeLinkError;
-static uint16_t metronomeConfigSent;
+static MetronomeSettings metronomeSent;
 static uint32_t metronomeLastSend;
+static uint8_t metronomeTrainingRequested;
+static MetronomeTraining metronomeTraining;
+static MetronomeTraining metronomeDraft;
+
+/* A picker choice updates only the draft until Apply (for training fields). */
+enum
+{
+	METRO_PICK_NONE,
+	METRO_PICK_METER,
+	METRO_PICK_SUBDIVISION,
+	METRO_PICK_SOUND,
+	METRO_PICK_ACCENT,
+	METRO_PICK_INTERVAL,
+	METRO_PICK_STEP,
+	METRO_PICK_CAP,
+	METRO_PICK_DURATION,
+	METRO_PICK_LEAD
+};
+static uint8_t metronomePickerRequested;
+static uint8_t metronomePicker;
+static uint8_t metronomePickerValue;
 
 /* Session-only settings, independent of global/preset storage and drum tempo. */
 static uint8_t metronomeBpm = 120;
@@ -70,6 +92,20 @@ static uint8_t metronomeSound = 0;
 #define ID_BUTTON_METRONOME_SOUND (GUI_ID_USER + 0x25)
 #define ID_BUTTON_METRONOME_ACCENT (GUI_ID_USER + 0x26)
 #define ID_BUTTON_METRONOME_TOGGLE (GUI_ID_USER + 0x27)
+#define ID_BUTTON_METRONOME_TRAINING (GUI_ID_USER + 0x28)
+#define ID_WINDOW_METRO_TRAINING (GUI_ID_USER + 0x29)
+#define ID_METRO_TRAINING_BACK (GUI_ID_USER + 0x2A)
+#define ID_METRO_MODE_FIRST (GUI_ID_USER + 0x2B)
+#define ID_METRO_FIELD_FIRST (GUI_ID_USER + 0x2E)
+#define ID_METRO_TRAINING_APPLY (GUI_ID_USER + 0x33)
+#define ID_WINDOW_METRO_PICKER (GUI_ID_USER + 0x34)
+#define ID_METRO_OPTION_FIRST (GUI_ID_USER + 0x35)
+#define ID_METRO_PICKER_CANCEL (GUI_ID_USER + 0x3A)
+#define ID_METRO_NUMBER_MINUS (GUI_ID_USER + 0x3B)
+#define ID_METRO_NUMBER_MINUS1 (GUI_ID_USER + 0x3C)
+#define ID_METRO_NUMBER_PLUS1 (GUI_ID_USER + 0x3D)
+#define ID_METRO_NUMBER_PLUS (GUI_ID_USER + 0x3E)
+#define ID_METRO_NUMBER_ACCEPT (GUI_ID_USER + 0x3F)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -158,7 +194,6 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 #define METRO_MUTED       0x00c7bdb2u
 #define METRO_INK         0x00232710u
 #define METRO_TEAL        0x00cbe561u
-#define METRO_TEAL_DARK   0x00333818u
 #define METRO_AMBER       0x005fb8f1u
 #define METRO_AMBER_DARK  0x001c3649u
 #define METRO_IDLE_DOT    0x00332b20u
@@ -169,36 +204,72 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 #define METRO_DOTS_W 752
 #define METRO_DOTS_H 109
 
-static const GUI_RECT metronomeStatusRect = {604, 21, 775, 50};
+static const char *const metronomeMeters[] = {"3/4", "4/4", "6/4"};
 
 typedef struct
 {
 	const char *title;
-	const char *status[3]; /* Stopped, running, link error. */
+	const char *status[METRONOME_EXPIRED + 1];
+	const char *linkError;
+	const char *leadStatus;
+	const char *timedStatus;
+	const char *untimedStatus;
 	const char *labels[4]; /* Meter, subdivision, sound, accent. */
 	const char *notes[METRONOME_SUBDIVISION_COUNT];
 	const char *sounds[METRONOME_SOUND_COUNT];
 	const char *accent[2];
 	const char *transport[2];
 	const char *position;
-	const char *noPosition;
+	const char *training;
+	const char *rampLabel;
+	const char *modes[3];
+	const char *fields[5];
+	const char *choose[4];
+	const char *apply;
+	const char *cancel;
+	const char *accept;
+	const char *unlimited;
+	const char *bars[2]; /* One, multiple. */
+	const char *minutes[2];
+	const char *leadSummary;
+	const char *rampSummary;
+	const char *noRampAtCap;
+	const char *durationSummary;
+	const char *durationLeadSummary;
+	const char *unlimitedSummary;
 } MetronomeStrings;
 
 static const MetronomeStrings *MetronomeText(void)
 {
 	static const MetronomeStrings english = {
-		"Metronome", {"Stopped", "Running", "DSP link error"},
+		"Metronome", {"Stopped", "Waiting for DSP...", "", "", "Practice complete", "DSP lease expired"},
+		"DSP link error", "Lead-in: bar %u of %u · Practice time has not started",
+		"Practice · %s remaining", "Practice · No time limit",
 		{"METER", "SUBDIVISION", "SOUND", "FIRST BEAT ACCENT"},
 		{"Quarter", "Eighth", "Triplet", "Sixteenth"}, {"Click", "Wood", "Beep"},
-		{"Off", "On · Bell"}, {"Start", "Stop"},
-		"Beat %u of %u · subdivision %u of %u", "No active beat"
+		{"Off", "On · Bell"}, {"Start", "Stop"}, "Beat %u of %u · subdivision %u of %u",
+		"Training", "TEMPO RAMP", {"No ramp", "By bars", "By time"},
+		{"EVERY", "INCREASE", "MAX TEMPO", "DURATION", "LEAD-IN"},
+		{"Choose meter", "Choose subdivision", "Choose sound", "Choose first beat accent"},
+		"Apply", "Cancel", "OK", "Unlimited", {"bar", "bars"}, {"minute", "minutes"},
+		"Lead-in: %s", "+%u BPM every %s, up to %u BPM", "Starting tempo is already at or above the cap",
+		"Stops after %s of practice.", "Stops after %s of practice. Lead-in is not included.",
+		"No practice time limit."
 	};
 	static const MetronomeStrings spanish = {
-		"Metrónomo", {"Detenido", "En marcha", "Error de enlace DSP"},
+		"Metrónomo", {"Detenido", "Esperando al DSP...", "", "", "Práctica completada", "Control DSP caducado"},
+		"Error de enlace DSP", "Cuenta previa: compás %u de %u · El tiempo aún no cuenta",
+		"Práctica · Quedan %s", "Práctica · Sin límite de tiempo",
 		{"COMPÁS", "SUBDIVISIÓN", "SONIDO", "ACENTO DEL PRIMER PULSO"},
 		{"Negras", "Corcheas", "Tresillos", "Semicorcheas"}, {"Clic", "Madera", "Pitido"},
-		{"No", "Sí · Campana"}, {"Iniciar", "Detener"},
-		"Pulso %u de %u · subdivisión %u de %u", "Sin pulso activo"
+		{"No", "Sí · Campana"}, {"Iniciar", "Detener"}, "Pulso %u de %u · subdivisión %u de %u",
+		"Entrenamiento", "SUBIDA DE TEMPO", {"Sin subida", "Por compases", "Por tiempo"},
+		{"CADA", "SUBIR", "TEMPO MÁXIMO", "DURACIÓN", "CUENTA PREVIA"},
+		{"Elegir compás", "Elegir subdivisión", "Elegir sonido", "Elegir acento del primer pulso"},
+		"Aplicar", "Cancelar", "Aceptar", "Sin límite", {"compás", "compases"}, {"minuto", "minutos"},
+		"Cuenta previa: %s", "+%u BPM cada %s, hasta %u BPM", "El tempo inicial ya alcanza o supera el máximo",
+		"Se detiene a los %s de práctica.", "Se detiene a los %s de práctica. La cuenta previa no se incluye.",
+		"Sin límite de tiempo de práctica."
 	};
 	uint16_t language;
 	Getlanguagetype(&language);
@@ -220,32 +291,124 @@ static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_SOUND, 24, 347, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_ACCENT, 407, 347, 369, 58, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 752, 52, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TRAINING, 590, 10, 186, 48, 0, 0, 0},
 };
+
+static const GUI_WIDGET_CREATE_INFO metronomeTrainingWidgets[] =
+{
+	{WINDOW_CreateIndirect, "", ID_WINDOW_METRO_TRAINING, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_TRAINING_BACK, 20, 7, 146, 54, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_MODE_FIRST,     24, 111, 242, 52, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_MODE_FIRST + 1, 279, 111, 242, 52, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_MODE_FIRST + 2, 534, 111, 242, 52, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_FIELD_FIRST,      24, 179, 242, 64, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_FIELD_FIRST + 1, 279, 179, 242, 64, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_FIELD_FIRST + 2, 534, 179, 242, 64, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_FIELD_FIRST + 3,  24, 257, 369, 64, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_FIELD_FIRST + 4, 407, 257, 369, 64, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_METRO_TRAINING_APPLY,   24, 417, 752, 52, 0, 0, 0},
+};
+
+static void MetronomeFormatTime(char *label, unsigned int size, unsigned int seconds)
+{
+	snprintf(label, size, "%u:%02u", seconds / 60u, seconds % 60u);
+}
+
+static uint8_t MetronomeBaseOption(uint8_t picker)
+{
+	switch (picker)
+	{
+	case METRO_PICK_METER: return metronomeMeter;
+	case METRO_PICK_SUBDIVISION: return metronomeSubdivision;
+	case METRO_PICK_SOUND: return metronomeSound;
+	default: return metronomeAccent;
+	}
+}
+
+static void MetronomeFormatTrainingValue(char *value, unsigned int size, uint8_t picker, uint8_t number)
+{
+	const MetronomeStrings *s = MetronomeText();
+	switch (picker)
+	{
+	case METRO_PICK_INTERVAL:
+		snprintf(value, size, "%u %s", (unsigned int)number,
+			metronomeDraft.mode == METRONOME_RAMP_MINUTES ? s->minutes[number != 1] : s->bars[number != 1]);
+		break;
+	case METRO_PICK_STEP:
+		snprintf(value, size, "+%u BPM", (unsigned int)number);
+		break;
+	case METRO_PICK_CAP:
+		snprintf(value, size, "%u BPM", number ? (unsigned int)number : (unsigned int)METRONOME_BPM_MAX);
+		break;
+	case METRO_PICK_DURATION:
+		if (number)
+			MetronomeFormatTime(value, size, number * 60u);
+		else
+			snprintf(value, size, "%s", s->unlimited);
+		break;
+	case METRO_PICK_LEAD:
+		if (number)
+			snprintf(value, size, "%u %s", (unsigned int)number, s->bars[number != 1]);
+		else
+			snprintf(value, size, "%s", s->accent[0]);
+		break;
+	default:
+		value[0] = 0;
+		break;
+	}
+}
+
+static void DrawMetronomeCardText(const WIDGET_ITEM_DRAW_INFO *item, const char *label, const char *value,
+	GUI_COLOR color, int chevron)
+{
+	int middle = (item->y0 + item->y1) / 2;
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringAt(label, item->x0 + 17, item->y0 + 8);
+	if (chevron)
+	{
+		uint8_t pen = GUI_SetPenSize(2);
+		GUI_DrawLine(item->x1 - 29, middle - 6, item->x1 - 22, middle);
+		GUI_DrawLine(item->x1 - 22, middle, item->x1 - 29, middle + 6);
+		GUI_SetPenSize(pen);
+	}
+	GUI_SetFont(GUI_FONT_24B_1);
+	GUI_SetColor(color);
+	GUI_DispStringAt(value, item->x0 + 17, item->y0 + 27);
+}
 
 static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 {
 	int id = WM_GetId(item->hWin);
-	int back = id == ID_BUTTON_METRONOME_BACK;
+	int back = id == ID_BUTTON_METRONOME_BACK || id == ID_METRO_TRAINING_BACK || id == ID_METRO_PICKER_CANCEL;
 	int transport = id == ID_BUTTON_METRONOME_TOGGLE;
+	int primary = transport || id == ID_METRO_TRAINING_APPLY || id == ID_METRO_NUMBER_ACCEPT;
+	int choice = id >= ID_METRO_OPTION_FIRST && id < ID_METRO_PICKER_CANCEL;
+	int selected = choice ? (id - ID_METRO_OPTION_FIRST ==
+		(metronomePicker == METRO_PICK_LEAD ? metronomeDraft.lead_in : MetronomeBaseOption(metronomePicker))) :
+		(id >= ID_METRO_MODE_FIRST && id < ID_METRO_FIELD_FIRST && id - ID_METRO_MODE_FIRST == metronomeDraft.mode);
+	int outline = selected || id == ID_BUTTON_METRONOME_TRAINING;
+	int disabled = id >= ID_METRO_FIELD_FIRST && id < ID_METRO_FIELD_FIRST + 3 && !metronomeDraft.mode;
 	int pressed = BUTTON_IsPressed(item->hWin);
+	const MetronomeStrings *strings = MetronomeText();
 	int x0 = item->x0, y0 = item->y0, x1 = item->x1, y1 = item->y1;
 	int middle = (y0 + y1) / 2;
 
 	if (item->Cmd == WIDGET_ITEM_DRAW_BACKGROUND)
 	{
-		GUI_SetColor(SetUserColor(COLOR_BK));
+		GUI_COLOR bg = id >= ID_METRO_OPTION_FIRST ? SetUserColor(COLOR_PRSET_BKCOLOR) : SetUserColor(COLOR_BK);
+		GUI_SetColor(bg);
 		GUI_FillRect(x0, y0, x1, y1);
 		if (!back || pressed)
 		{
-			/* Darken the pressed theme color so light text remains legible. */
-			GUI_SetColor(transport ? (pressed ? 0x00a9c747u : METRO_TEAL) :
+			GUI_SetColor(primary ? (pressed ? 0x00a9c747u : METRO_TEAL) :
 				(pressed ? (SetUserColor(COLOR_BTN1_PRESSED) & 0x00fefefeu) >> 1 :
-					SetUserColor(COLOR_BTN2_UNPRESSED)));
+					(disabled ? bg : SetUserColor(COLOR_BTN2_UNPRESSED))));
 			GUI_FillRoundedRect(x0, y0, x1, y1, 10);
-			if (!transport)
+			if (!primary)
 			{
-				uint8_t pen = GUI_SetPenSize(1);
-				GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+				uint8_t pen = GUI_SetPenSize(outline ? 2 : 1);
+				GUI_SetColor(outline ? METRO_TEAL : SetUserColor(COLOR_BTN2_LINE));
 				GUI_DrawRoundedRect(x0, y0, x1, y1, 10);
 				GUI_SetPenSize(pen);
 			}
@@ -259,30 +422,29 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
 	if (id >= ID_BUTTON_METRONOME_METER && id <= ID_BUTTON_METRONOME_ACCENT)
 	{
-		static const char *const meters[] = {"3/4", "4/4", "6/4"};
-		const MetronomeStrings *strings = MetronomeText();
-		const char *values[] = {meters[metronomeMeter], strings->notes[metronomeSubdivision],
+		const char *values[] = {metronomeMeters[metronomeMeter], strings->notes[metronomeSubdivision],
 			strings->sounds[metronomeSound], strings->accent[metronomeAccent]};
 		int option = id - ID_BUTTON_METRONOME_METER;
-
-		GUI_SetFont(GUI_FONT_16_1);
-		GUI_SetColor(METRO_MUTED);
-		GUI_DispStringAt(strings->labels[option], x0 + 17, y0 + 8);
-		uint8_t pen = GUI_SetPenSize(2);
-		GUI_DrawLine(x1 - 29, middle - 6, x1 - 22, middle);
-		GUI_DrawLine(x1 - 22, middle, x1 - 29, middle + 6);
-		GUI_SetPenSize(pen);
-		GUI_SetFont(GUI_FONT_24B_1);
-		GUI_SetColor(id == ID_BUTTON_METRONOME_ACCENT && metronomeAccent ?
-			METRO_AMBER : SetUserColor(COLOR_TEXT_LIGHT));
-		GUI_DispStringAt(values[option], x0 + 17, y0 + 27);
+		DrawMetronomeCardText(item, strings->labels[option], values[option],
+			id == ID_BUTTON_METRONOME_ACCENT && metronomeAccent ? METRO_AMBER : SetUserColor(COLOR_TEXT_LIGHT), 1);
+	}
+	else if (id >= ID_METRO_FIELD_FIRST && id < ID_METRO_TRAINING_APPLY)
+	{
+		const uint8_t values[] = {metronomeDraft.interval, metronomeDraft.step, metronomeDraft.max_bpm,
+			metronomeDraft.duration_minutes, metronomeDraft.lead_in};
+		int field = id - ID_METRO_FIELD_FIRST;
+		char value[32] = "-";
+		if (!disabled)
+			MetronomeFormatTrainingValue(value, sizeof(value), METRO_PICK_INTERVAL + field, values[field]);
+		DrawMetronomeCardText(item, strings->fields[field], value,
+			disabled ? METRO_MUTED : SetUserColor(COLOR_TEXT_LIGHT), !disabled);
 	}
 	else
 	{
 		GUI_RECT rect = {x0, y0, x1, y1};
 		if (transport)
 		{
-			const char *label = MetronomeText()->transport[metronomeRunning];
+			const char *label = strings->transport[metronomeRunning];
 			GUI_SetFont(GUI_FONT_24B_1);
 			rect.x0 = (x0 + x1 - GUI_GetStringDistX(label) - 25) / 2;
 			GUI_SetColor(METRO_INK);
@@ -298,10 +460,23 @@ static int DrawMetronomeButton(const WIDGET_ITEM_DRAW_INFO *item)
 		}
 		else
 		{
-			char label[32];
+			char label[48];
 			BUTTON_GetText(item->hWin, label, sizeof(label));
-			GUI_SetFont(back ? &GUI_Fontmp100ENCNRegular34 : &GUI_Fontmp100ENCNRegular30);
-			GUI_DispStringInRect(label, &rect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+			GUI_SetColor(primary ? METRO_INK : outline ? METRO_TEAL : SetUserColor(COLOR_TEXT_LIGHT));
+			GUI_SetFont(id == ID_BUTTON_METRONOME_BACK || id == ID_METRO_TRAINING_BACK ?
+				&GUI_Fontmp100ENCNRegular34 : (choice || primary ? GUI_FONT_24B_1 : GUI_FONT_20B_1));
+			if (choice)
+			{
+				rect.x0 += 22;
+				if (selected)
+				{
+					uint8_t pen = GUI_SetPenSize(2);
+					GUI_DrawLine(x1 - 40, middle, x1 - 35, middle + 5);
+					GUI_DrawLine(x1 - 35, middle + 5, x1 - 26, middle - 6);
+					GUI_SetPenSize(pen);
+				}
+			}
+			GUI_DispStringInRect(label, &rect, (choice ? GUI_TA_LEFT : GUI_TA_HCENTER) | GUI_TA_VCENTER);
 		}
 	}
 	return 0;
@@ -316,11 +491,11 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	}
 
 	const int center = METRO_DOTS_W / 2;
-	const int valid = metronomePosition != METRONOME_POSITION_INVALID;
-	const int beat = valid ? metronomePosition / metronomeDotSubdivisions : -1;
-	const int sub = valid ? metronomePosition % metronomeDotSubdivisions : -1;
+	const int valid = metronomeLive.position != METRONOME_POSITION_INVALID;
+	const int beat = valid ? metronomeLive.position / metronomeDotSubdivisions : -1;
+	const int sub = valid ? metronomeLive.position % metronomeDotSubdivisions : -1;
 	GUI_RECT caption = {0, 80, METRO_DOTS_W - 1, METRO_DOTS_H - 3};
-	char position[64];
+	char position[112];
 	uint8_t pen = GUI_SetPenSize(1);
 
 	GUI_SetBkColor(SetUserColor(COLOR_BK));
@@ -352,7 +527,7 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	for (int i = 0; i < metronomeDotSubdivisions; ++i)
 	{
 		int x = center + (2 * i + 1 - metronomeDotSubdivisions) * 10;
-		GUI_SetColor(sub == i ? (metronomePosition == 0 && metronomeDotAccent ? METRO_AMBER : METRO_TEAL) : METRO_MUTED);
+		GUI_SetColor(sub == i ? (metronomeLive.position == 0 && metronomeDotAccent ? METRO_AMBER : METRO_TEAL) : METRO_MUTED);
 		if (sub == i)
 			GUI_FillCircle(x, 67, 5);
 		else
@@ -360,56 +535,77 @@ static void MetronomeDotsCallback(WM_MESSAGE *message)
 	}
 
 	const MetronomeStrings *strings = MetronomeText();
-	if (valid)
+	const char *status = strings->status[metronomeLive.state];
+	GUI_COLOR color = METRO_MUTED;
+	if (metronomeLinkError)
+	{
+		status = strings->linkError;
+		color = METRO_AMBER;
+	}
+	else if (metronomeLive.state == METRONOME_LEAD_IN)
+	{
+		snprintf(position, sizeof(position), strings->leadStatus, (unsigned int)metronomeLive.lead_in_bar,
+			(unsigned int)metronomeSent.training.lead_in);
+		status = position;
+		color = METRO_AMBER;
+	}
+	else if (metronomeLive.state == METRONOME_PRACTICE && metronome_has_training(&metronomeSent.training))
+	{
+		status = strings->untimedStatus;
+		if (metronomeSent.training.duration_minutes)
+		{
+			char time[8];
+			MetronomeFormatTime(time, sizeof(time), metronomeLive.remaining_seconds);
+			snprintf(position, sizeof(position), strings->timedStatus, time);
+			status = position;
+		}
+		color = METRO_TEAL;
+	}
+	else if (valid)
+	{
 		snprintf(position, sizeof(position), strings->position, (unsigned int)(beat + 1),
-			(unsigned int)metronomeDotBeats, (unsigned int)(sub + 1),
-			(unsigned int)metronomeDotSubdivisions);
+			(unsigned int)metronomeDotBeats, (unsigned int)(sub + 1), (unsigned int)metronomeDotSubdivisions);
+		status = position;
+	}
+	else if (metronomeLive.state == METRONOME_COMPLETE || metronomeLive.state == METRONOME_EXPIRED)
+		color = metronomeLive.state == METRONOME_COMPLETE ? METRO_TEAL : METRO_AMBER;
 	GUI_SetFont(GUI_FONT_16_1);
-	GUI_SetColor(METRO_MUTED);
-	GUI_DispStringInRect(valid ? position : strings->noPosition, &caption, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetColor(color);
+	GUI_DispStringInRect(status, &caption, GUI_TA_HCENTER | GUI_TA_VCENTER);
 	GUI_SetPenSize(pen);
 }
 
-static void UpdateMetronomeDots(uint8_t position)
+static void UpdateMetronomeLive(const MetronomeTelemetry *data, uint8_t linkError)
 {
 	uint8_t beats = metronome_beats(metronomeMeter);
 	uint8_t subdivisions = metronomeSubdivision + 1u;
-	if (position == metronomePosition && beats == metronomeDotBeats &&
-		subdivisions == metronomeDotSubdivisions && metronomeAccent == metronomeDotAccent)
-		return;
-	metronomePosition = position;
+	int invalidate = data->position != metronomeLive.position || beats != metronomeDotBeats ||
+		subdivisions != metronomeDotSubdivisions || metronomeAccent != metronomeDotAccent ||
+		linkError != metronomeLinkError || data->state != metronomeLive.state ||
+		data->lead_in_bar != metronomeLive.lead_in_bar || data->remaining_seconds != metronomeLive.remaining_seconds;
+	metronomePanelDirty |= data->bpm != metronomeLive.bpm || data->state != metronomeLive.state;
+	metronomeLive = *data;
+	metronomeLinkError = linkError;
 	metronomeDotBeats = beats;
 	metronomeDotSubdivisions = subdivisions;
 	metronomeDotAccent = metronomeAccent;
-	if (hWinMetronomeDots)
+	if (invalidate && hWinMetronomeDots)
 		WM_InvalidateWindow(hWinMetronomeDots);
 }
 
-static void DrawMetronomeHeader(void)
+static void DrawMetronomeFrame(void)
 {
-	GUI_RECT statusText = metronomeStatusRect;
-	GUI_RECT bpmLabel = {436, 100, 510, 142};
-	GUI_COLOR statusColor = metronomeLinkError ? METRO_AMBER : (metronomeRunning ? METRO_TEAL : METRO_MUTED);
-	const char *status = MetronomeText()->status[metronomeLinkError ? 2 : metronomeRunning];
-	int width;
-
 	GUI_SetBkColor(SetUserColor(COLOR_BK));
 	GUI_Clear();
 	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
 	GUI_DrawHLine(68, 0, 799);
-	GUI_SetFont(GUI_FONT_16_1);
-	width = GUI_GetStringDistX(status) + 35;
-	if (width < 111)
-		width = 111;
-	if (statusText.x1 - width > statusText.x0)
-		statusText.x0 = statusText.x1 - width;
-	GUI_SetColor(metronomeLinkError ? METRO_AMBER_DARK : (metronomeRunning ? METRO_TEAL_DARK : METRO_IDLE_DOT));
-	GUI_FillRoundedRect(statusText.x0, statusText.y0, statusText.x1, statusText.y1, 14);
-	GUI_SetColor(statusColor);
-	GUI_FillCircle(statusText.x0 + 13, 35, 4);
-	statusText.x0 += 25;
 	GUI_SetTextMode(GUI_TM_TRANS);
-	GUI_DispStringInRect(status, &statusText, GUI_TA_LEFT | GUI_TA_VCENTER);
+}
+
+static void DrawMetronomeHeader(void)
+{
+	GUI_RECT bpmLabel = {436, 100, 510, 142};
+	DrawMetronomeFrame();
 	GUI_SetFont(GUI_FONT_20_ASCII);
 	GUI_SetColor(METRO_MUTED);
 	GUI_DispStringInRect("BPM", &bpmLabel, GUI_TA_LEFT | GUI_TA_VCENTER);
@@ -419,6 +615,7 @@ static void LocalizeMetronomePanel(WM_HWIN window)
 {
 	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_BACK), LoadString(STATIC_STR_BACK));
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_TITLE), MetronomeText()->title);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_BUTTON_METRONOME_TRAINING), MetronomeText()->training);
 	metronomePanelDirty = 1;
 }
 
@@ -426,11 +623,13 @@ static void RefreshMetronomePanel(WM_HWIN window)
 {
 	char bpm[4];
 
-	snprintf(bpm, sizeof(bpm), "%u", (unsigned int)metronomeBpm);
+	if (metronomeLive.state == METRONOME_PENDING)
+		strcpy(bpm, "-");
+	else
+		snprintf(bpm, sizeof(bpm), "%u", (unsigned int)(metronomeLive.bpm ? metronomeLive.bpm : metronomeBpm));
 	TEXT_SetText(WM_GetDialogItem(window, ID_TEXT_METRONOME_BPM), bpm);
 	for (int id = ID_BUTTON_METRONOME_METER; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
 		WM_InvalidateWindow(WM_GetDialogItem(window, id));
-	WM_InvalidateRect(window, &metronomeStatusRect);
 	metronomePanelDirty = 0;
 }
 
@@ -459,10 +658,10 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 			TEXT_SetTextColor(text, SetUserColor(COLOR_TEXT_LIGHT));
 			TEXT_SetTextAlign(text, GUI_TA_VCENTER | (id == ID_TEXT_METRONOME_BPM ? GUI_TA_RIGHT : GUI_TA_HCENTER));
 		}
-		for (int id = ID_BUTTON_METRONOME_MINUS5; id <= ID_BUTTON_METRONOME_TOGGLE; ++id)
+		for (int id = ID_BUTTON_METRONOME_MINUS5; id <= ID_BUTTON_METRONOME_TRAINING; ++id)
 			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
 
-		UpdateMetronomeDots(METRONOME_POSITION_INVALID);
+		UpdateMetronomeLive(&metronomeLive, metronomeLinkError);
 		hWinMetronomeDots = WM_CreateWindowAsChild(METRO_DOTS_X, METRO_DOTS_Y, METRO_DOTS_W, METRO_DOTS_H,
 			message->hWin, WM_CF_SHOW | WM_CF_DISABLED, MetronomeDotsCallback, 0);
 		LocalizeMetronomePanel(message->hWin);
@@ -496,18 +695,15 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 		case ID_BUTTON_METRONOME_PLUS5:
 			AdjustMetronomeBpm(5);
 			break;
-		case ID_BUTTON_METRONOME_SUBDIVISION:
-			metronomeSubdivision = (metronomeSubdivision + 1u) % METRONOME_SUBDIVISION_COUNT;
-			break;
+		case ID_BUTTON_METRONOME_TRAINING:
+			metronomeTrainingRequested = 1;
+			return;
 		case ID_BUTTON_METRONOME_METER:
-			metronomeMeter = (metronomeMeter + 1u) % METRONOME_METER_COUNT;
-			break;
+		case ID_BUTTON_METRONOME_SUBDIVISION:
 		case ID_BUTTON_METRONOME_SOUND:
-			metronomeSound = (metronomeSound + 1u) % METRONOME_SOUND_COUNT;
-			break;
 		case ID_BUTTON_METRONOME_ACCENT:
-			metronomeAccent ^= 1u;
-			break;
+			metronomePickerRequested = METRO_PICK_METER + WM_GetId(message->hWinSrc) - ID_BUTTON_METRONOME_METER;
+			return;
 		default:
 			return;
 		}
@@ -519,10 +715,355 @@ static void MetronomePanelCallback(WM_MESSAGE *message)
 	}
 }
 
-static uint16_t MetronomeConfig(uint8_t enabled)
+static void RefreshMetronomeTraining(WM_HWIN window)
 {
-	return metronome_pack_config(metronomeBpm, metronomeSubdivision, metronomeMeter,
-		metronomeAccent, metronomeSound, enabled);
+	const MetronomeStrings *s = MetronomeText();
+	BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_TRAINING_BACK), LoadString(STATIC_STR_BACK));
+	BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_TRAINING_APPLY), s->apply);
+	for (int mode = METRONOME_RAMP_NONE; mode <= METRONOME_RAMP_MINUTES; ++mode)
+		BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_MODE_FIRST + mode), s->modes[mode]);
+	for (int field = 0; field < 3; ++field)
+	{
+		WM_HWIN item = WM_GetDialogItem(window, ID_METRO_FIELD_FIRST + field);
+		if (metronomeDraft.mode == METRONOME_RAMP_NONE)
+			WM_DisableWindow(item);
+		else
+			WM_EnableWindow(item);
+	}
+	for (int id = ID_METRO_MODE_FIRST; id < ID_METRO_TRAINING_APPLY; ++id)
+		WM_InvalidateWindow(WM_GetDialogItem(window, id));
+	WM_InvalidateWindow(window);
+}
+
+static void DrawMetronomeTraining(void)
+{
+	const MetronomeStrings *s = MetronomeText();
+	GUI_RECT title = {185, 7, 615, 61};
+	GUI_RECT first = {36, 342, 763, 369};
+	GUI_RECT second = {36, 369, 763, 398};
+	char lead[40], ramp[96], summary[150];
+	uint8_t cap = metronomeDraft.max_bpm ? metronomeDraft.max_bpm : METRONOME_BPM_MAX;
+
+	DrawMetronomeFrame();
+	GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+	GUI_SetFont(GUI_FONT_24B_1);
+	GUI_DispStringInRect(s->training, &title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+	GUI_SetColor(METRO_MUTED);
+	GUI_SetFont(GUI_FONT_16_1);
+	GUI_DispStringAt(s->rampLabel, 24, 84);
+	GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+	GUI_FillRoundedRect(24, 337, 775, 401, 10);
+	GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+	GUI_DrawRoundedRect(24, 337, 775, 401, 10);
+
+	const char *rampText = s->modes[0];
+	if (metronomeDraft.mode != METRONOME_RAMP_NONE)
+	{
+		if (metronomeBpm >= cap)
+			rampText = s->noRampAtCap;
+		else
+		{
+			char interval[24];
+			MetronomeFormatTrainingValue(interval, sizeof(interval), METRO_PICK_INTERVAL, metronomeDraft.interval);
+			snprintf(ramp, sizeof(ramp), s->rampSummary, (unsigned int)metronomeDraft.step, interval, (unsigned int)cap);
+			rampText = ramp;
+		}
+	}
+	const char *firstLine = rampText;
+	if (metronomeDraft.lead_in)
+	{
+		char bars[24];
+		MetronomeFormatTrainingValue(bars, sizeof(bars), METRO_PICK_LEAD, metronomeDraft.lead_in);
+		snprintf(lead, sizeof(lead), s->leadSummary, bars);
+		snprintf(summary, sizeof(summary), "%s · %s", lead, rampText);
+		firstLine = summary;
+	}
+	GUI_SetColor(METRO_MUTED);
+	GUI_DispStringInRect(firstLine, &first, GUI_TA_HCENTER | GUI_TA_VCENTER);
+
+	const char *secondLine = s->unlimitedSummary;
+	if (metronomeDraft.duration_minutes)
+	{
+		char time[8];
+		MetronomeFormatTime(time, sizeof(time), metronomeDraft.duration_minutes * 60u);
+		snprintf(summary, sizeof(summary), metronomeDraft.lead_in ? s->durationLeadSummary : s->durationSummary, time);
+		secondLine = summary;
+		GUI_SetColor(METRO_AMBER);
+	}
+	GUI_DispStringInRect(secondLine, &second, GUI_TA_HCENTER | GUI_TA_VCENTER);
+}
+
+static void MetronomeTrainingCallback(WM_MESSAGE *message)
+{
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+		for (int id = ID_METRO_TRAINING_BACK; id <= ID_METRO_TRAINING_APPLY; ++id)
+			BUTTON_SetSkin(WM_GetDialogItem(message->hWin, id), DrawMetronomeButton);
+		RefreshMetronomeTraining(message->hWin);
+		break;
+	case WM_PAINT:
+		DrawMetronomeTraining();
+		break;
+	case WM_NOTIFY_PARENT:
+		if (message->Data.v == WM_NOTIFICATION_RELEASED)
+		{
+			int id = WM_GetId(message->hWinSrc);
+			if (id == ID_METRO_TRAINING_BACK)
+				metronomeTrainingRequested = 0;
+			else if (id == ID_METRO_TRAINING_APPLY && metronome_valid_training(&metronomeDraft))
+			{
+				metronomeTraining = metronomeDraft;
+				metronomeTrainingRequested = 0;
+			}
+			else if (id >= ID_METRO_MODE_FIRST && id < ID_METRO_FIELD_FIRST)
+			{
+				uint8_t mode = id - ID_METRO_MODE_FIRST;
+				if (mode != metronomeDraft.mode)
+				{
+					metronomeDraft.interval = mode == METRONOME_RAMP_MEASURES ? 4u :
+						(mode == METRONOME_RAMP_MINUTES ? 1u : 0u);
+					metronomeDraft.step = mode ? (metronomeDraft.step ? metronomeDraft.step : 5u) : 0u;
+					if (!mode)
+						metronomeDraft.max_bpm = 0;
+					metronomeDraft.mode = mode;
+					RefreshMetronomeTraining(message->hWin);
+				}
+			}
+			else if (id >= ID_METRO_FIELD_FIRST && id < ID_METRO_TRAINING_APPLY &&
+				(metronomeDraft.mode || id >= ID_METRO_FIELD_FIRST + 3))
+				metronomePickerRequested = METRO_PICK_INTERVAL + id - ID_METRO_FIELD_FIRST;
+		}
+		break;
+	default:
+		WM_DefaultProc(message);
+		break;
+	}
+}
+
+static uint8_t MetronomePickerOptionCount(void)
+{
+	switch (metronomePicker)
+	{
+	case METRO_PICK_METER: return METRONOME_METER_COUNT;
+	case METRO_PICK_SUBDIVISION: return METRONOME_SUBDIVISION_COUNT;
+	case METRO_PICK_SOUND: return METRONOME_SOUND_COUNT;
+	case METRO_PICK_ACCENT: return 2;
+	case METRO_PICK_LEAD: return METRONOME_LEAD_IN_MAX + 1;
+	default: return 0; /* Other fields use a numeric picker. */
+	}
+}
+
+static void MetronomePickerOptionText(uint8_t option, char *value, unsigned int size)
+{
+	const MetronomeStrings *s = MetronomeText();
+	switch (metronomePicker)
+	{
+	case METRO_PICK_METER: snprintf(value, size, "%s", metronomeMeters[option]); break;
+	case METRO_PICK_SUBDIVISION: snprintf(value, size, "%s", s->notes[option]); break;
+	case METRO_PICK_SOUND: snprintf(value, size, "%s", s->sounds[option]); break;
+	case METRO_PICK_ACCENT: snprintf(value, size, "%s", s->accent[option]); break;
+	default: MetronomeFormatTrainingValue(value, size, METRO_PICK_LEAD, option); break;
+	}
+}
+
+static void MetronomePickerButton(WM_HWIN window, int id, int x, int y, int width, int height, const char *label)
+{
+	WM_HWIN item = BUTTON_CreateEx(x, y, width, height, window, WM_CF_SHOW, 0, id);
+	if (item)
+	{
+		BUTTON_SetSkin(item, DrawMetronomeButton);
+		BUTTON_SetText(item, label);
+	}
+}
+
+static void LocalizeMetronomePicker(WM_HWIN window)
+{
+	uint8_t count = MetronomePickerOptionCount();
+	for (uint8_t i = 0; i < count; ++i)
+	{
+		char label[32];
+		MetronomePickerOptionText(i, label, sizeof(label));
+		BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_OPTION_FIRST + i), label);
+	}
+	BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_PICKER_CANCEL), MetronomeText()->cancel);
+	if (!count)
+		BUTTON_SetText(WM_GetDialogItem(window, ID_METRO_NUMBER_ACCEPT), MetronomeText()->accept);
+	WM_InvalidateWindow(window);
+}
+
+static void MetronomePickerCallback(WM_MESSAGE *message)
+{
+	uint8_t count = MetronomePickerOptionCount();
+	int top = count == 5 ? 18 : 61;
+	int bottom = count == 5 ? 462 : 418;
+	const GUI_RECT valueRect = {250, 168, 550, 227};
+
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+		for (int i = 0; i < count; ++i)
+			MetronomePickerButton(message->hWin, ID_METRO_OPTION_FIRST + i, 144, top + 70 + 59 * i,
+				512, 51, "");
+		if (!count)
+		{
+			MetronomePickerButton(message->hWin, ID_METRO_NUMBER_MINUS, 151, 167, 47, 60, "-5");
+			MetronomePickerButton(message->hWin, ID_METRO_NUMBER_MINUS1, 202, 167, 47, 60, "-1");
+			MetronomePickerButton(message->hWin, ID_METRO_NUMBER_PLUS1, 551, 167, 47, 60, "+1");
+			MetronomePickerButton(message->hWin, ID_METRO_NUMBER_PLUS, 602, 167, 47, 60, "+5");
+			MetronomePickerButton(message->hWin, ID_METRO_NUMBER_ACCEPT, 144, 262, 512, 53, "");
+		}
+		MetronomePickerButton(message->hWin, ID_METRO_PICKER_CANCEL, 144, bottom - 65, 512, 47, "");
+		LocalizeMetronomePicker(message->hWin);
+		break;
+	case WM_PAINT:
+	{
+		const MetronomeStrings *s = MetronomeText();
+		int training = metronomePicker >= METRO_PICK_INTERVAL;
+		GUI_RECT title = {144, top + 9, 655, top + 59};
+		/* Keep the underlying panel recognizable, without allowing taps through. */
+		unsigned int alphaEnabled = GUI_EnableAlpha(1);
+		GUI_SetColor(GUI_MAKE_ALPHA(192u, 0x00110d0au));
+		GUI_FillRect(0, 0, 799, 479);
+		GUI_EnableAlpha(alphaEnabled);
+		GUI_SetColor(SetUserColor(COLOR_PRSET_BKCOLOR));
+		GUI_FillRoundedRect(115, top, 685, bottom, 16);
+		GUI_SetColor(SetUserColor(COLOR_BTN2_LINE));
+		GUI_DrawRoundedRect(115, top, 685, bottom, 16);
+		GUI_SetFont(GUI_FONT_24B_1);
+		GUI_SetTextMode(GUI_TM_TRANS);
+		GUI_SetColor(SetUserColor(COLOR_TEXT_LIGHT));
+		GUI_DispStringInRect(training ? s->fields[metronomePicker - METRO_PICK_INTERVAL] :
+			s->choose[metronomePicker - METRO_PICK_METER], &title, GUI_TA_LEFT | GUI_TA_VCENTER);
+		if (!count)
+		{
+			char value[32];
+			GUI_RECT rect = valueRect;
+			MetronomeFormatTrainingValue(value, sizeof(value), metronomePicker, metronomePickerValue);
+			GUI_SetFont(GUI_FONT_32B_1);
+			GUI_DispStringInRect(value, &rect, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		}
+		break;
+	}
+	case WM_NOTIFY_PARENT:
+		if (message->Data.v == WM_NOTIFICATION_RELEASED)
+		{
+			int id = WM_GetId(message->hWinSrc);
+			if (id == ID_METRO_PICKER_CANCEL)
+				metronomePickerRequested = METRO_PICK_NONE;
+			else if (count && id >= ID_METRO_OPTION_FIRST && id < ID_METRO_OPTION_FIRST + count)
+			{
+				uint8_t value = id - ID_METRO_OPTION_FIRST;
+				switch (metronomePicker)
+				{
+				case METRO_PICK_METER: metronomePanelDirty |= metronomeMeter != value; metronomeMeter = value; break;
+				case METRO_PICK_SUBDIVISION: metronomePanelDirty |= metronomeSubdivision != value; metronomeSubdivision = value; break;
+				case METRO_PICK_SOUND: metronomePanelDirty |= metronomeSound != value; metronomeSound = value; break;
+				case METRO_PICK_ACCENT: metronomePanelDirty |= metronomeAccent != value; metronomeAccent = value; break;
+				case METRO_PICK_LEAD: metronomeDraft.lead_in = value; break;
+				}
+				metronomePickerRequested = METRO_PICK_NONE;
+			}
+			else if (!count && id == ID_METRO_NUMBER_ACCEPT)
+			{
+				switch (metronomePicker)
+				{
+				case METRO_PICK_INTERVAL: metronomeDraft.interval = metronomePickerValue; break;
+				case METRO_PICK_STEP: metronomeDraft.step = metronomePickerValue; break;
+				case METRO_PICK_CAP:
+					metronomeDraft.max_bpm = metronomePickerValue == METRONOME_BPM_MAX ? 0u : metronomePickerValue;
+					break;
+				case METRO_PICK_DURATION: metronomeDraft.duration_minutes = metronomePickerValue; break;
+				}
+				metronomePickerRequested = METRO_PICK_NONE;
+			}
+			else if (!count && id >= ID_METRO_NUMBER_MINUS && id <= ID_METRO_NUMBER_PLUS)
+			{
+				int min = 1, max = METRONOME_RAMP_STEP_MAX;
+				static const int deltas[] = {-5, -1, 1, 5};
+				int value = metronomePickerValue + deltas[id - ID_METRO_NUMBER_MINUS];
+				if (metronomePicker == METRO_PICK_INTERVAL)
+					max = metronomeDraft.mode == METRONOME_RAMP_MINUTES ? METRONOME_RAMP_MINUTES_MAX : METRONOME_RAMP_MEASURES_MAX;
+				else if (metronomePicker == METRO_PICK_CAP)
+				{
+					min = METRONOME_BPM_MIN;
+					max = METRONOME_BPM_MAX;
+				}
+				else if (metronomePicker == METRO_PICK_DURATION)
+				{
+					min = 0;
+					max = METRONOME_DURATION_MAX;
+				}
+				metronomePickerValue = value < min ? min : value > max ? max : value;
+				WM_InvalidateRect(message->hWin, &valueRect);
+			}
+		}
+		break;
+	default:
+		WM_DefaultProc(message);
+		break;
+	}
+}
+
+static void CloseMetronomePicker(void)
+{
+	if (hWinMetronomePicker)
+		GUI_EndDialog(hWinMetronomePicker, 0);
+	hWinMetronomePicker = 0;
+	metronomePicker = METRO_PICK_NONE;
+}
+
+static void ServiceMetronomeDialogs(void)
+{
+	static const GUI_WIDGET_CREATE_INFO pickerWindow[] = {
+		{WINDOW_CreateIndirect, "", ID_WINDOW_METRO_PICKER, 0, 0, 800, 480, WM_CF_STAYONTOP | WM_CF_HASTRANS, 0, 0},
+	};
+
+	if (hWinMetronomePicker && !metronomePickerRequested)
+	{
+		CloseMetronomePicker();
+		if (hWinMetronomeTraining)
+			RefreshMetronomeTraining(hWinMetronomeTraining);
+	}
+	if (metronomeTrainingRequested && !hWinMetronomeTraining)
+	{
+		metronomeDraft = metronomeTraining;
+		hWinMetronomeTraining = GUI_CreateDialogBox(metronomeTrainingWidgets, GUI_COUNTOF(metronomeTrainingWidgets),
+			MetronomeTrainingCallback, hWinMetronomePanel, 0, 0);
+		if (!hWinMetronomeTraining)
+			metronomeTrainingRequested = 0;
+	}
+	else if (!metronomeTrainingRequested && hWinMetronomeTraining)
+	{
+		CloseMetronomePicker();
+		metronomePickerRequested = METRO_PICK_NONE;
+		GUI_EndDialog(hWinMetronomeTraining, 0);
+		hWinMetronomeTraining = 0;
+	}
+
+	if (metronomePickerRequested && !hWinMetronomePicker)
+	{
+		metronomePicker = metronomePickerRequested;
+		switch (metronomePicker)
+		{
+		case METRO_PICK_INTERVAL: metronomePickerValue = metronomeDraft.interval; break;
+		case METRO_PICK_STEP: metronomePickerValue = metronomeDraft.step; break;
+		case METRO_PICK_CAP: metronomePickerValue = metronomeDraft.max_bpm ? metronomeDraft.max_bpm : METRONOME_BPM_MAX; break;
+		case METRO_PICK_DURATION: metronomePickerValue = metronomeDraft.duration_minutes; break;
+		}
+		WM_HWIN parent = hWinMetronomeTraining ? hWinMetronomeTraining : hWinMetronomePanel;
+		hWinMetronomePicker = GUI_CreateDialogBox(pickerWindow, GUI_COUNTOF(pickerWindow),
+			MetronomePickerCallback, parent, 0, 0);
+		if (!hWinMetronomePicker)
+			metronomePickerRequested = metronomePicker = METRO_PICK_NONE;
+	}
+}
+
+static MetronomeSettings MetronomeRequest(uint8_t enabled)
+{
+	MetronomeSettings settings = {metronome_pack_config(metronomeBpm, metronomeSubdivision, metronomeMeter,
+		metronomeAccent, metronomeSound, enabled), metronomeTraining};
+	return settings;
 }
 
 /* Control SPI is synchronous. Call only in the state loop or in deinit, never
@@ -530,58 +1071,70 @@ static uint16_t MetronomeConfig(uint8_t enabled)
  */
 static uint8_t SendMetronomeStop(void)
 {
-	uint16_t config = MetronomeConfig(0);
+	MetronomeSettings settings = MetronomeRequest(0);
 	metronomeRunning = 0;
-	return ADSP_SetMetronome(config, 0, NULL) || ADSP_SetMetronome(config, 0, NULL);
+	return ADSP_SetMetronome(&settings, 0, NULL) || ADSP_SetMetronome(&settings, 0, NULL);
 }
 
 static void ServiceMetronomePanel(void)
 {
 	uint32_t now = GetSysTime();
-	uint16_t config = MetronomeConfig(1);
-	uint8_t position = metronomePosition;
+	MetronomeSettings settings = MetronomeRequest(1);
+	MetronomeTelemetry live = metronomeLive;
+	uint8_t linkError = metronomeLinkError;
 	uint8_t toggle = metronomeToggleRequested;
+	uint8_t wasRunning = metronomeRunning;
+	uint8_t changed = !metronome_same_settings(&settings, &metronomeSent);
 	metronomeToggleRequested = 0;
 
 	if (toggle && metronomeRunning)
 	{
-		metronomeLinkError = !SendMetronomeStop();
-		metronomePanelDirty = 1;
+		linkError = !SendMetronomeStop();
+		live = metronome_no_telemetry(0);
 	}
-	else if (toggle || (metronomeRunning && (config != metronomeConfigSent ||
-		now - metronomeLastSend >= METRONOME_REFRESH_MS)))
+	else if (toggle || (metronomeRunning && (changed || now - metronomeLastSend >= METRONOME_REFRESH_MS)))
 	{
-		/* Count from the request start, not the ACK, so waiting on SPI
-		 * doesn't extend the poll interval. No polls while stopped.
-		 */
+		/* Count from request start. Poll even under the editor/selector. */
 		metronomeLastSend = now;
-		if (ADSP_SetMetronome(config, toggle, &position))
+		if (ADSP_SetMetronome(&settings, toggle, &live))
 		{
-			metronomePanelDirty |= !metronomeRunning;
-			metronomeRunning = 1;
-			metronomeLinkError = 0;
-			metronomeConfigSent = config;
+			metronomeSent = settings;
+			linkError = 0;
+			metronomeRunning = live.state != METRONOME_COMPLETE && live.state != METRONOME_EXPIRED;
+			if (live.state == METRONOME_EXPIRED)
+				linkError = !SendMetronomeStop();
 		}
 		else
 		{
 			/* A missed ACK doesn't tell us whether the DSP heard Start. */
 			SendMetronomeStop();
-			metronomeLinkError = 1;
-			metronomePanelDirty = 1;
+			live = metronome_no_telemetry(0);
+			linkError = 1;
 		}
 	}
+	else if (!metronomeRunning && changed)
+		live = metronome_no_telemetry(0);
 
-	UpdateMetronomeDots(metronomeRunning ? position : METRONOME_POSITION_INVALID);
+	metronomePanelDirty |= wasRunning != metronomeRunning;
+	UpdateMetronomeLive(&live, linkError);
 	if (metronomePanelDirty)
 		RefreshMetronomePanel(hWinMetronomePanel);
+	ServiceMetronomeDialogs();
 }
 
 static void CloseMetronomePanel(void)
 {
 	metronomeToggleRequested = 0;
+	metronomeTrainingRequested = 0;
+	metronomePickerRequested = METRO_PICK_NONE;
 	if (metronomeRunning)
 		metronomeLinkError = !SendMetronomeStop();
 
+	CloseMetronomePicker();
+	if (hWinMetronomeTraining)
+		GUI_EndDialog(hWinMetronomeTraining, 0);
+	hWinMetronomeTraining = 0;
+	metronomeLive = metronome_no_telemetry(0);
 	if (hWinMetronomePanel)
 	{
 		GUI_EndDialog(hWinMetronomePanel, 0);
@@ -1718,6 +2271,10 @@ void GlobalWork1ms(void)
 			LocalizeMetronomePanel(hWinMetronomePanel);
 			if (hWinMetronomeDots)
 				WM_InvalidateWindow(hWinMetronomeDots);
+			if (hWinMetronomeTraining)
+				RefreshMetronomeTraining(hWinMetronomeTraining);
+			if (hWinMetronomePicker)
+				LocalizeMetronomePicker(hWinMetronomePicker);
 		}
 		hItem = WM_GetDialogItem(hWinGlobalWork, ID_BUTTON_0);
 		BUTTON_SetText(hItem, LoadString(STATIC_STR_BACK));

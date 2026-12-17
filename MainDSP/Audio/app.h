@@ -11,6 +11,7 @@
 #include "config.h"
 #include <string.h>
 #include "MemoryAllocationFunDeclar.h"
+#include "../../Components/Metronome/metronome_config.h"
 
 #include "fsl_gpio.h"
 #include "fsl_iomuxc.h"
@@ -334,7 +335,7 @@ extern uint8_t overload_cnt;
 void remarks_task(void);
 
 void init_param(void);
-uint8_t metronome_set_config(uint16_t config, uint8_t restart, uint8_t *position);
+void metronome_set_config(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data);
 void MIDI_enable(void);
 void MIDI_rec_timeout(void);
 void MIDI_send_timeout(void);

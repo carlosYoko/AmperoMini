@@ -6,7 +6,6 @@
 #include "dsp_realtime_control.h"
 #include "fsl_edma.h"
 #include "fsl_lpspi_cmsis.h"
-#include "../../Components/Metronome/metronome_config.h"
 
 #define ADSP_RST_SET()	    GPIO_PinWrite(ADSP_RST_PORT, ADSP_RST_PIN, 1U)
 #define ADSP_RST_CLEAN()    GPIO_PinWrite(ADSP_RST_PORT, ADSP_RST_PIN, 0U)
@@ -2303,32 +2302,37 @@ uint8_t ADSP_SetDrumBPM(uint16_t bpm)
     return ack;
 }
 
-uint8_t ADSP_SetMetronome(uint16_t config, uint8_t restart, uint8_t *position)
+#if METRONOME_REQUEST_BYTES > SPI_BUFF_LEN - MIDI_HEAD_SIZE - MIDI_TAIL_SIZE || \
+    METRONOME_REPLY_BYTES > SPI_BUFF_LEN - MIDI_HEAD_SIZE - MIDI_TAIL_SIZE
+#error Metronome payload must fit in the control packet
+#endif
+
+uint8_t ADSP_SetMetronome(const MetronomeSettings *settings, uint8_t restart, MetronomeTelemetry *data)
 {
+    static uint16_t exchange_token;
+    MetronomeTelemetry reply;
+    if (!metronome_valid_request(settings, restart))
+        return 0;
+
     /* Run polling has a short budget; on stop allow the slave's previous
      * ACK wait (50 ms) and reset delay (10 ms) to clear before retrying.
      */
-    uint32_t timeout_ms = (config & METRONOME_ENABLED) ? 12u : 65u;
+    uint32_t timeout_ms = (settings->config & METRONOME_ENABLED) ? 12u : 65u;
+    uint16_t token = ++exchange_token;
     memset(SPI_SendPack, 0, SPI_BUFF_LEN);
     memset(SPI_RecPack, 0, SPI_BUFF_LEN);
-
-    for (unsigned int i = 0; i < 4u; ++i)
-        SPI_SendPack[MIDI_HEAD_SIZE + i] = (uint8_t)((config >> (4u * i)) & 0x0fu);
-    SPI_SendPack[MIDI_HEAD_SIZE + 4] = restart;
+    metronome_encode_request(SPI_SendPack + MIDI_HEAD_SIZE, settings, restart, token);
 
     SPI_PackageData(SPI_SendPack, MIDI_REQUEST_DATA, ADDR_SET_METRONOME, SPI_BUFF_LEN);
     if (ExchangeControlData(SPI_SendPack, SPI_RecPack, SPI_BUFF_LEN, timeout_ms) ||
         !SPI_ParseData(SPI_RecPack, ADDR_SET_METRONOME, SPI_BUFF_LEN) ||
         SPI_RecPack[8] != MIDI_REQUEST_DATA ||
         memcmp(&SPI_RecPack[13], &SPI_SendPack[13], 4) != 0 ||
-        SPI_RecPack[MIDI_HEAD_SIZE] != 1)
+        !metronome_decode_reply(SPI_RecPack + MIDI_HEAD_SIZE, settings, token, &reply))
         return 0;
 
-    uint8_t pulse = SPI_RecPack[MIDI_HEAD_SIZE + 1];
-    if (!metronome_valid_position(config, pulse))
-        return 0;
-    if (position)
-        *position = pulse;
+    if (data)
+        *data = reply;
     return 1;
 }
 
