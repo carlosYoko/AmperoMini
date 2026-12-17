@@ -20,6 +20,7 @@
 
 #define METRONOME_SUBDIVISION_COUNT 4u /* quarter, eighth, triplet, sixteenth */
 #define METRONOME_METER_COUNT 3u       /* 3/4, 4/4, 6/4 (quarter beats) */
+#define METRONOME_VOLUME_COUNT 3u     /* Original, +6 dB, +12 dB before master. */
 #define METRONOME_SOUND_COUNT 3u       /* Click, Wood, Beep */
 
 /* The byte after ACK is the zero-based pulse within the bar, or no position yet.
@@ -135,6 +136,7 @@ typedef struct
     MetronomePattern pattern;
     uint8_t analysis;
     uint32_t take_id; /* MCU keeps this constant through renewals and Stop. */
+    uint8_t volume;   /* Click and completion cue level, independent of master. */
 } MetronomeSettings;
 
 static inline uint8_t metronome_burst_pulses(uint8_t index)
@@ -253,7 +255,7 @@ typedef struct
     MetronomeTake take;
 } MetronomeTelemetry;
 
-static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
+static inline uint8_t metronome_same_take(const MetronomeSettings *a, const MetronomeSettings *b)
 {
     return a->config == b->config && a->training.mode == b->training.mode &&
            a->training.interval == b->training.interval && a->training.step == b->training.step &&
@@ -264,9 +266,19 @@ static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const 
            a->take_id == b->take_id;
 }
 
+static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
+{
+    return metronome_same_take(a, b) && a->volume == b->volume;
+}
+
+static inline uint8_t metronome_has_ramp_or_lead(const MetronomeTraining *training)
+{
+    return training->mode != METRONOME_RAMP_NONE || training->lead_in;
+}
+
 static inline uint8_t metronome_has_training(const MetronomeTraining *training)
 {
-    return training->mode != METRONOME_RAMP_NONE || training->duration_minutes || training->lead_in;
+    return metronome_has_ramp_or_lead(training) || training->duration_minutes;
 }
 
 static inline uint8_t metronome_valid_training(const MetronomeTraining *training)
@@ -288,19 +300,20 @@ static inline uint8_t metronome_valid_pattern(const MetronomeSettings *settings)
 {
     const MetronomePattern *pattern = &settings->pattern;
     if (pattern->mode == METRONOME_PATTERN_BURSTS)
-        return !metronome_has_training(&settings->training) &&
+        return !metronome_has_ramp_or_lead(&settings->training) &&
                pattern->burst_index < METRONOME_BURST_OPTION_COUNT && pattern->rest_index < METRONOME_BURST_OPTION_COUNT;
     return !pattern->burst_index && !pattern->rest_index &&
            (pattern->mode == METRONOME_PATTERN_CONTINUOUS ||
-            (pattern->mode == METRONOME_PATTERN_SILENT_CLICK && !metronome_has_training(&settings->training)));
+            (pattern->mode == METRONOME_PATTERN_SILENT_CLICK && !metronome_has_ramp_or_lead(&settings->training)));
 }
 
 static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
 {
     return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
            metronome_valid_pattern(settings) && settings->analysis <= METRONOME_ANALYSIS_BENDS &&
+           settings->volume < METRONOME_VOLUME_COUNT &&
            (!settings->analysis || (settings->pattern.mode == METRONOME_PATTERN_CONTINUOUS &&
-                                    !metronome_has_training(&settings->training))) &&
+                                    !metronome_has_ramp_or_lead(&settings->training))) &&
            restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
 }
 
@@ -345,9 +358,9 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
     const MetronomeTraining *training = &settings->training;
     const uint8_t enabled = (settings->config & METRONOME_ENABLED) != 0;
     const uint8_t take = data->take.state;
-    const uint8_t closed = take == METRONOME_TAKE_CLOSED;
-    const uint8_t mode = (enabled && data->state == METRONOME_PRACTICE) || closed ?
-                         settings->analysis : METRONOME_ANALYSIS_NONE;
+    const uint8_t final = take == METRONOME_TAKE_CLOSED || take == METRONOME_TAKE_COMPLETE;
+    const uint8_t mode = final && settings->analysis == METRONOME_ANALYSIS_DYNAMICS ? METRONOME_ANALYSIS_NONE :
+        ((enabled && data->state == METRONOME_PRACTICE) || final ? settings->analysis : METRONOME_ANALYSIS_NONE);
     const uint8_t expected = data->state == METRONOME_COMPLETE ? METRONOME_TAKE_COMPLETE :
         data->state == METRONOME_EXPIRED ? METRONOME_TAKE_EXPIRED :
         (data->state == METRONOME_PRACTICE || data->state == METRONOME_LEAD_IN) ? METRONOME_TAKE_ACTIVE :
@@ -359,8 +372,8 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
         (data->take.bars > data->take.frames / (METRONOME_SAMPLE_RATE * 60u * 3u / METRONOME_BPM_MAX)) ||
         !metronome_valid_analysis(mode == METRONOME_ANALYSIS_BENDS ? METRONOME_ANALYSIS_NONE : mode,
                                   &data->analysis) ||
-        !metronome_valid_bend(mode == METRONOME_ANALYSIS_BENDS && (!closed || data->bend.status), &data->bend) ||
-        (closed && (data->analysis.signal || (data->bend.status && data->bend.status != METRONOME_BEND_TRACKING))))
+        !metronome_valid_bend(mode == METRONOME_ANALYSIS_BENDS && (!final || data->bend.status), &data->bend) ||
+        (final && (data->analysis.signal || (data->bend.status && data->bend.status != METRONOME_BEND_TRACKING))))
         return 0;
     if (!(settings->config & METRONOME_ENABLED) || data->state == METRONOME_PENDING)
     {
@@ -400,8 +413,8 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 5u
-#define METRONOME_REQUEST_BYTES 26u
+#define METRONOME_WIRE_VERSION 6u
+#define METRONOME_REQUEST_BYTES 27u
 #define METRONOME_REPLY_BYTES 64u
 #define METRONOME_BEND_WIRE_BIAS 8192 /* Signed cents, offset binary; zero cents = 8192. */
 
@@ -469,6 +482,7 @@ static inline void metronome_encode_request(volatile uint8_t *wire, const Metron
     wire[19] = settings->pattern.rest_index;
     wire[20] = settings->analysis;
     metronome_write_groups(wire + 21, 5, settings->take_id);
+    wire[26] = settings->volume;
 }
 
 static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, MetronomeSettings *settings,
@@ -492,6 +506,7 @@ static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, Met
     settings->pattern.rest_index = wire[19];
     settings->analysis = wire[20];
     settings->take_id = (uint32_t)take_id;
+    settings->volume = wire[26];
     return metronome_valid_request(settings, *restart);
 }
 
