@@ -11,6 +11,8 @@ static GUI_RECT para_rect;
 
 static WM_HWIN CreateGlobalWorkWindow(void);
 static WM_HWIN hWinGlobalWork;
+static WM_HWIN hWinMetronomePanel;
+static uint8_t metronomePanelRequested;
 
 #define ID_WINDOW_0 (GUI_ID_USER + 0x00)
 #define ID_BUTTON_0 (GUI_ID_USER + 0x01)
@@ -34,6 +36,10 @@ static WM_HWIN hWinGlobalWork;
 #define ID_PROGBAR_2 (GUI_ID_USER + 0x16)
 #define ID_TEXT_7 (GUI_ID_USER + 0x17)
 #define ID_TEXT_8 (GUI_ID_USER + 0x18)
+#define ID_BUTTON_METRONOME (GUI_ID_USER + 0x19)
+#define ID_WINDOW_METRONOME (GUI_ID_USER + 0x1A)
+#define ID_BUTTON_METRONOME_BACK (GUI_ID_USER + 0x1B)
+#define ID_TEXT_METRONOME_TITLE (GUI_ID_USER + 0x1C)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -92,6 +98,7 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 {
 	{WINDOW_CreateIndirect, "Window", ID_WINDOW_0, 0, 0, 800, 480, 0, 0x0, 0},
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_0, 20, 0, 146, 80, 0, 0x0, 0},
+	{BUTTON_CreateIndirect, "Metronome", ID_BUTTON_METRONOME, 590, 0, 190, 80, 0, 0x0, 0},
 
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_1, 60, 92, 180, 124, 0, 0x0, 0},
 	{BUTTON_CreateIndirect, "Button", ID_BUTTON_2, 310, 92, 180, 124, 0, 0x0, 0},
@@ -114,6 +121,53 @@ static const GUI_WIDGET_CREATE_INFO _aDialogCreate[] =
 	{TEXT_CreateIndirect, " ", ID_TEXT_7, 108, 369, 502, 51, 0, 0x0, 0},
 	{TEXT_CreateIndirect, " ", ID_TEXT_8, 130, 420, 570, 55, 0, 0x0, 0},
 };
+
+static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
+{
+	{WINDOW_CreateIndirect, "Metronome", ID_WINDOW_METRONOME, 0, 0, 800, 480, WM_CF_STAYONTOP, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 0, 146, 80, 0, 0, 0},
+	{TEXT_CreateIndirect, "Metronome", ID_TEXT_METRONOME_TITLE, 270, 25, 260, 45, 0, 0, 0},
+};
+
+static void MetronomePanelCallback(WM_MESSAGE *message)
+{
+	switch (message->MsgId)
+	{
+	case WM_INIT_DIALOG:
+	{
+		WM_HWIN back = WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK);
+		WM_HWIN title = WM_GetDialogItem(message->hWin, ID_TEXT_METRONOME_TITLE);
+
+		WINDOW_SetBkColor(message->hWin, SetUserColor(COLOR_BK));
+		BUTTON_SetFont(back, &GUI_Fontmp100ENCNRegular34);
+		BUTTON_SetText(back, LoadString(STATIC_STR_BACK));
+		BUTTON_SetSkin(back, _DrawSkinFlex_TitleBTN);
+		TEXT_SetFont(title, &GUI_Fontmp100ENCNRegular34);
+		TEXT_SetTextColor(title, SetUserColor(COLOR_TEXT_LIGHT));
+		TEXT_SetTextAlign(title, GUI_TA_HCENTER | GUI_TA_VCENTER);
+		break;
+	}
+	case WM_NOTIFY_PARENT:
+		if (WM_GetId(message->hWinSrc) == ID_BUTTON_METRONOME_BACK &&
+		    message->Data.v == WM_NOTIFICATION_RELEASED)
+		{
+			metronomePanelRequested = 0;
+		}
+		break;
+	default:
+		WM_DefaultProc(message);
+		break;
+	}
+}
+
+static void CloseMetronomePanel(void)
+{
+	if (hWinMetronomePanel)
+	{
+		GUI_EndDialog(hWinMetronomePanel, 0);
+		hWinMetronomePanel = 0;
+	}
+}
 
 static const uint16_t GlobalRectXY[11][4] =
 {
@@ -701,6 +755,10 @@ static void _cbDialog(WM_MESSAGE * pMsg)
 		BUTTON_SetText(hItem, LoadString(STATIC_STR_BACK));
 		BUTTON_SetSkin(hItem, _DrawSkinFlex_TitleBTN);
 
+		hItem = WM_GetDialogItem(pMsg->hWin, ID_BUTTON_METRONOME);
+		BUTTON_SetFont(hItem, &GUI_Fontmp100ENCNRegular34);
+		BUTTON_SetSkin(hItem, _DrawSkinFlex_TitleBTN);
+
 		hItem = WM_GetDialogItem(pMsg->hWin, ID_BUTTON_11);
 		BUTTON_SetFont(hItem, &GUI_Fontmp100ENCNRegular34);
 		BUTTON_SetTextColor(hItem, 0, SetUserColor(COLOR_TEXT_LIGHT));
@@ -770,10 +828,20 @@ static void _cbDialog(WM_MESSAGE * pMsg)
 		GlobalFocusFunc(GlobalMainSelIndex);
 		break;
 	case WM_NOTIFY_PARENT:
+		if (hWinMetronomePanel)
+		{
+			break;
+		}
 		Id = WM_GetId(pMsg->hWinSrc);
 		NCode = pMsg->Data.v;
 		switch (Id)
 		{
+		case ID_BUTTON_METRONOME:
+			if (NCode == WM_NOTIFICATION_RELEASED)
+			{
+				metronomePanelRequested = 1;
+			}
+			break;
 		case ID_BUTTON_0:
 			switch (NCode)
 			{
@@ -1108,7 +1176,10 @@ void GlobalWork1ms(void)
 	uint16_t sleeptime;
 
 	WM_SelectWindow(hWinGlobalWork);
-	GlobalTouchUserFunc(&GlobalState);
+	if (!hWinMetronomePanel)
+	{
+		GlobalTouchUserFunc(&GlobalState);
+	}
 
 	if (GlobalMainSelIndex != GlobalMainSelIndex_pre)
 	{
@@ -1605,6 +1676,20 @@ void GlobalWork1ms(void)
 		StateSele(GLOBAL_BackState);
 		GLOBAL_BackState = GLOBAL_WORK_STATE;
 	}
+	else if (metronomePanelRequested && !hWinMetronomePanel)
+	{
+		/* Create and close the child outside emWin's notification callback. */
+		hWinMetronomePanel = GUI_CreateDialogBox(metronomePanelWidgets,
+			GUI_COUNTOF(metronomePanelWidgets), MetronomePanelCallback, hWinGlobalWork, 0, 0);
+		if (!hWinMetronomePanel)
+		{
+			metronomePanelRequested = 0;
+		}
+	}
+	else if (!metronomePanelRequested)
+	{
+		CloseMetronomePanel();
+	}
 }
 
 void GlobalWorkInit(void)
@@ -1646,6 +1731,8 @@ void GlobalWorkInit(void)
 
 void GlobalWorkDeInit(void)
 {
+	metronomePanelRequested = 0;
+	CloseMetronomePanel();
 	GUI_EndDialog(hWinGlobalWork, 0);
 }
 
