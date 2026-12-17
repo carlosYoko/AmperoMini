@@ -1,6 +1,6 @@
 # Build GNU experimental
 
-Fork no oficial, no respaldado ni mantenido por Hotone. Este build no ha sido probado en una pedalera; un paquete válido no demuestra arranque ni audio.
+Fork no oficial, no respaldado ni mantenido por Hotone. El candidato GNU limpio aún no se ha probado en una pedalera; las correcciones se comprobaron en builds de diagnóstico.
 
 ## Fuentes y dependencias
 
@@ -29,7 +29,7 @@ git archive HEAD | MSYS_NO_PATHCONV=1 docker run --pull=never --network none \
   tar --no-same-owner -xf -
   make -j"$(nproc)" dsp mcu
   make test
-  make pack PACK_ARGS="--version B2.2 --output /tmp/AmperoMini-GNU-B2.2.bin"
+  make pack PACK_ARGS="--version B2.2.8 --output /tmp/AmperoMini-GNU-Candidate-B2.2.8.bin"
 '
 ```
 
@@ -37,6 +37,13 @@ git archive HEAD | MSYS_NO_PATHCONV=1 docker run --pull=never --network none \
 
 ## Validación de la base
 
-Ambos núcleos compilaron y enlazaron, y pasaron los tres tests del empaquetador. El paquete experimental `B2.2` de 7 601 524 bytes dio el mismo SHA-256 que el paquete generado por separado desde `746ec3b` con las mismas herramientas y argumentos: `140a67784a396b47930a6b42b06e29177e7b3e149b68eef6aab3fac268b7691e`. Se comprobaron la cabecera `FRMW`, su checksum, la tabla de segmentos y el contenido frente a los binarios y recursos usados en el build. No se realizó prueba en hardware ni se publicó el binario.
+Ambos núcleos compilaron y enlazaron, y pasaron los tres tests del empaquetador. El paquete experimental `B2.2` de 7 601 524 bytes dio el mismo SHA-256 que el paquete generado por separado desde `746ec3b` con las mismas herramientas y argumentos: `140a67784a396b47930a6b42b06e29177e7b3e149b68eef6aab3fac268b7691e`. Se comprobaron la cabecera `FRMW`, su checksum, la tabla de segmentos y el contenido frente a los binarios y recursos usados en el build. Esa comparación es de la base original, no del candidato con correcciones. No se publicó el binario.
+
+## Validación en la pedalera
+
+- `B2.2`: arrancó, pero el medidor de salida no se movía y no había audio. El firmware oficial V2.2 restauró la salida.
+- `B2.2.4`: la traza situó la pérdida de señal en CAB. La multiplicación compleja recibía 256 flotantes como si fueran 256 bins complejos y escribía fuera del búfer. Con el conteo corregido a 128 bins, el usuario confirmó que `B2.2.5` recuperó el audio.
+- `B2.2.6`: cambiar la función de bypass no resolvió la pantalla negra; ese cambio no se incorpora al candidato. `B2.2.7` parte de `B2.2.5` y usa almacenamiento válido para `WM_MESSAGE` en la edición de presets, tomando solo el cambio relevante de [maestun `b58e033`](https://github.com/maestun/AmperoMini/commit/b58e033c13d636e0e4341528ba8f796757a8d768). El usuario confirmó que volvió a poder conmutar bloques.
+- `B2.2.8`: candidato con ambas correcciones, sin las trazas ni el panel de diagnóstico. Pendiente comprobar arranque, audio, carga del mismo preset y conmutación desde la pantalla sin guardar. No equivale a una validación de todos los presets ni controles.
 
 Antes de distribuir un binario: conservar la [licencia no comercial de Hotone](../LICENSE) y los avisos aplicables, identificar cambios y facilitar la fuente correspondiente. Verificar los términos de redistribución aplicables a las bibliotecas enlazadas; en particular, el aviso de emWin 5.38 remite a términos de NXP y no basta por sí solo para confirmar que este binario se pueda redistribuir.
