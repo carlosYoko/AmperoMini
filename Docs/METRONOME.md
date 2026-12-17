@@ -25,6 +25,10 @@ The existing control exchange renews the lease and returns the zero-based pulse 
 
 While running, the panel starts one exchange every 30 ms, measured from the preceding request start. The two 96-byte packets at nominal 15 MHz take about 0.1 ms on the wire, excluding handshakes and processing. The run exchange has a 12 ms timeout; explicit stop attempts use a longer bounded timeout to allow DSP-side recovery. There are no periodic control packets while stopped. Position changes invalidate only the dot strip. The fastest pulse interval is 60 ms (250 BPM, sixteenths); touchscreen rendering and observed update latency still need hardware verification.
 
+## Hardware checkpoint
+
+The user approved the behavior and interface of `B2.2.11` on their pedal. The binary was built from `964e159` and has SHA-256 `47a3e244d79c5ea6de378c7dbb4c580cdaf19cea5a60adeb355b62a49baa2ecf`. Use this as the baseline before adding training modes. This is a local hardware checkpoint, not a published release.
+
 ## Host check
 
 From the repository root with a native C99 compiler:
