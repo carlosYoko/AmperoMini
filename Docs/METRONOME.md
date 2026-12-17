@@ -17,6 +17,7 @@ The seven click modes share the same metronome controls and start stopped. Bend 
 | **First Beat Accent** | Choose Off or On · Bell. With the accent on, a fixed, short Bell replaces the first pulse of each bar. The selected sound plays on all other pulses, including subdivisions of the first beat. |
 | **Training** | In Metronome and Speed Trainer, edit the ramp, duration and lead-in. |
 | **Timer** | Set **1–60 practice minutes** or **Unlimited**, independently in each of the eight practice modes. While running, the button shows time left, or elapsed active time when unlimited. |
+| **Volume** | Cycle through the original level, **+6 dB**, and **+12 dB** without restarting the current take. In Bends this affects the completion cue only. |
 | **Start / Stop** | Start a new run at beat one or stop practice. |
 
 The numbered dots show the beats in the bar; the smaller dots show subdivisions of the current beat. The first beat is marked amber when accent is on. While running, the displayed tempo, lead-in bar, practice countdown and active markers come from the DSP, even while the output is muted. The tempo is shown as `-` and the dots are inactive while waiting for the DSP to apply a new run. The configured starting tempo is not changed by a ramp.
@@ -55,7 +56,7 @@ Choose **Burst Pulses** (4, 6, 8, or 16) and **Rest Pulses** (2, 4, 8, or 16). B
 
 Use the **Exercise** selector to display one of the three six-string tablatures from the prototype (exercise 1 by default). Set tempo and subdivision and tap **Start** for a continuous 4/4 accompaniment (Click with downbeat accent). Switching exercises changes only the displayed tablature; it does not restart the click. No note tracking, input analysis or scoring is performed.
 
-A changed timing setting starts a fresh DSP run at the first pulse; opening or cancelling a selector does not interrupt playback.
+A changed timing setting starts a fresh DSP run at the first pulse; opening or cancelling a selector does not interrupt playback. Volume changes keep the current take and timer.
 
 ## Picking Coach / Técnica de púa
 
@@ -143,5 +144,5 @@ The full native C suite passed with GCC 14 and UBSan. Both cores compiled and li
 - Check for audible cuts and measure DSP headroom with heavy presets, looper and USB active, comparing analysis off and all three analysis modes. Confirm the stock tuner still behaves the same.
 - In Bend Trainer, check base stability and octave errors on real strings from different pickups and levels, low strings, noisy input and palm muting. Compare settled displacement against an external tuner/reference; record the string and screen together to measure visual latency and verify that loss of signal and Recapture hide old values. Check noise-floor sensitivity, heavy presets for audio dropouts, RAM-only target behavior, and Stop/Back while a note is ringing.
 - In **Statistics**, verify that opening from the grid (including on a fresh boot) starts no click or analysis and shows no invented picking/bend results. Compare accumulated time/bar counts after short takes, a timed completion, lead-in-only Stop, a Silent Click silence block, a Speed Bursts rest, and Bends (time only). Compare the stored bend after release/Recapture with the last valid measurement, then confirm a take without a valid measurement does not overwrite it. Exercise Stop, Back, switching modes and an audio-setting edit while active. Cancel Reset and verify the summary remains; confirm Reset and verify all mode settings remain. Leave and re-enter Global, then power cycle to check the RAM-only lifetime.
-- In each mode, set a short timer, then confirm the click stops at zero and the cue plays once (also in Bends), without a cue on manual Stop. Repeat under mute.
+- In each mode, set a short timer, then compare the three volume steps during a take, then confirm the click stops at zero and the cue plays once (also in Bends), without a cue on manual Stop. Repeat under mute.
 - Simulate a stalled/missing SPI reply and a lost Stop ACK. Verify the summary never duplicates a take, marks an unconfirmed end if both Stop replies are lost, and keeps the previous confirmed analysis results. Check Stop/Back latency, clarity of the link status, and rendering responsiveness. Host checks do not exercise the touchscreen, physical SPI link, audio headroom, or perceived click volume.

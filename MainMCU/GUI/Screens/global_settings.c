@@ -64,6 +64,7 @@ typedef struct
 	uint8_t meter;
 	uint8_t accent;
 	uint8_t sound;
+	uint8_t volume;
 	MetronomeTraining training;
 	MetronomePattern pattern;
 	uint8_t exercise;
@@ -170,6 +171,7 @@ static uint8_t metronomePickerValue;
 #define ID_STATS_RESET (ID_BEND_RECAPTURE + 1)
 #define ID_STATS_CANCEL (ID_STATS_RESET + 1)
 #define ID_PRACTICE_TIMER (ID_STATS_CANCEL + 1)
+#define ID_PRACTICE_VOLUME (ID_PRACTICE_TIMER + 1)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -432,8 +434,9 @@ static const GUI_WIDGET_CREATE_INFO practiceStatisticsWidgets[] =
 };
 
 #define PRACTICE_FOOTER \
-	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 434, 52, 0, 0, 0}, \
-	{BUTTON_CreateIndirect, "", ID_PRACTICE_TIMER, 468, 417, 308, 52, 0, 0, 0}
+	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_TOGGLE, 24, 417, 304, 52, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_TIMER, 338, 417, 210, 52, 0, 0, 0}, \
+	{BUTTON_CreateIndirect, "", ID_PRACTICE_VOLUME, 558, 417, 218, 52, 0, 0, 0}
 
 static const GUI_WIDGET_CREATE_INFO metronomePanelWidgets[] =
 {
@@ -1187,7 +1190,8 @@ static void DrawPracticeTab(void)
 
 static void InitPracticeFooter(WM_HWIN window)
 {
-	BUTTON_SetSkin(WM_GetDialogItem(window, ID_PRACTICE_TIMER), DrawMetronomeButton);
+	for (int id = ID_PRACTICE_TIMER; id <= ID_PRACTICE_VOLUME; ++id)
+		BUTTON_SetSkin(WM_GetDialogItem(window, id), DrawMetronomeButton);
 }
 
 static void RefreshPracticeFooter(WM_HWIN window)
@@ -1213,7 +1217,9 @@ static void RefreshPracticeFooter(WM_HWIN window)
 	else
 		snprintf(label, sizeof(label), "%s", spanish ? "Tiempo: libre" : "Timer: off");
 	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_TIMER), label);
-
+	snprintf(label, sizeof(label), "%s: %s", spanish ? "Volumen" : "Volume",
+		(const char *const[]){"0 dB", "+6 dB", "+12 dB"}[profile->volume]);
+	BUTTON_SetText(WM_GetDialogItem(window, ID_PRACTICE_VOLUME), label);
 }
 
 static int PracticeFooterAction(int id)
@@ -1221,6 +1227,13 @@ static int PracticeFooterAction(int id)
 	switch (id)
 	{
 	case ID_PRACTICE_TIMER: metronomePickerRequested = METRO_PICK_DURATION; break;
+	case ID_PRACTICE_VOLUME:
+	{
+		MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
+		profile->volume = (profile->volume + 1u) % METRONOME_VOLUME_COUNT;
+		metronomePanelDirty = 1;
+		break;
+	}
 	default: return 0;
 	}
 	return 1;
@@ -1837,7 +1850,8 @@ static MetronomeSettings MetronomeRequest(uint8_t enabled)
 		.training = profile->training,
 		.pattern = profile->pattern,
 		.analysis = profile->analysis,
-		.take_id = practiceTakeId
+		.take_id = practiceTakeId,
+		.volume = profile->volume
 	};
 	return settings;
 }
@@ -1914,6 +1928,7 @@ static void ServiceMetronomePanel(void)
 	uint8_t toggle = metronomeToggleRequested;
 	uint8_t wasRunning = metronomeRunning;
 	uint8_t changed = !metronome_same_take(&settings, &metronomeSent);
+	uint8_t volumeChanged = settings.volume != metronomeSent.volume;
 	uint8_t recapture = bendRecaptureRequested && metronomeRunning;
 	metronomeToggleRequested = bendRecaptureRequested = 0;
 
@@ -1928,8 +1943,8 @@ static void ServiceMetronomePanel(void)
 		if (!wasRunning || (!linkError && live.state != METRONOME_COMPLETE && live.state != METRONOME_EXPIRED))
 			ExchangeMetronomeRun(settings, GetSysTime(), 1, &live, &linkError);
 	}
-	else if (metronomeRunning && now - metronomeLastSend >=
-		(metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS))
+	else if (metronomeRunning && ((volumeChanged && !metronomePollMissed) || now - metronomeLastSend >=
+		(metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS)))
 		ExchangeMetronomeRun(settings, now, 0, &live, &linkError);
 	else if (!metronomeRunning && changed)
 		live = metronome_no_telemetry(0);
