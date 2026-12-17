@@ -44,15 +44,17 @@ static uint8_t metronomeTrainingRequested;
 static MetronomeTraining metronomeDraft;
 static int8_t pickingOffsetMs; /* RAM only; zero until measured. */
 static uint8_t palmMutedMax, palmOpenMin;
-static uint8_t calibrationRequested, calibrationAction, calibrationPage, calibrationCount, calibrationMutedDraft;
+static uint8_t calibrationRequested, calibrationAction, calibrationPage, calibrationCount;
+static uint8_t calibrationMutedDraft, calibrationHasMutedDraft; /* Zero is a valid muted edge. */
 
 enum
 {
-	CAL_ACTION_NONE, CAL_ACTION_START, CAL_ACTION_STOP, CAL_ACTION_CLEAR
+	CAL_ACTION_NONE, CAL_ACTION_START, CAL_ACTION_STOP, CAL_ACTION_CLEAR, CAL_ACTION_RESTART_PALM
 };
 enum
 {
-	CAL_INTRO, CAL_MUTED_DONE, CAL_ACCEPTED, CAL_RETRY, CAL_LINK_ERROR, CAL_CANCELED
+	CAL_INTRO, CAL_MUTED_DONE, CAL_ACCEPTED, CAL_TOO_FEW, CAL_TIMING_UNSTEADY, CAL_PALM_UNSTEADY,
+	CAL_PALM_SEPARATION, CAL_LINK_ERROR, CAL_CANCELED
 };
 
 enum
@@ -210,6 +212,7 @@ static uint8_t metronomePickerValue;
 #define ID_PRACTICE_CALIBRATE (ID_PALM_PATTERN_FIRST + (int)GUI_COUNTOF(palmMutePatterns))
 #define ID_CAL_ACTION (ID_PRACTICE_CALIBRATE + 1)
 #define ID_CAL_CLEAR (ID_CAL_ACTION + 1)
+#define ID_CAL_RESTART_PALM (ID_CAL_CLEAR + 1)
 
 #define MY_MESSAGE_1 (WM_USER + 0)
 #define MY_MESSAGE_2 (WM_USER + 1)
@@ -513,6 +516,7 @@ static const GUI_WIDGET_CREATE_INFO practiceCalibrationWidgets[] =
 	{BUTTON_CreateIndirect, "", ID_BUTTON_METRONOME_BACK, 20, 7, 146, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_CAL_ACTION, 24, 414, 368, 54, 0, 0, 0},
 	{BUTTON_CreateIndirect, "", ID_CAL_CLEAR, 408, 414, 368, 54, 0, 0, 0},
+	{BUTTON_CreateIndirect, "", ID_CAL_RESTART_PALM, 596, 7, 184, 54, 0, 0, 0},
 };
 
 #define PRACTICE_FOOTER \
@@ -2291,17 +2295,23 @@ static void RefreshPracticeCalibration(WM_HWIN window)
 {
 	const int es = PracticeSpanish();
 	const int palm = metronomeMode == PRACTICE_PALM_MUTE;
-	const int open = calibrationPage == CAL_MUTED_DONE;
+	const int open = palm && calibrationHasMutedDraft;
 	const char *action = metronomeRunning ? MetronomeText()->transport[1] :
 		palm ? (open ? (es ? "Medir sin apagar" : "Capture open") : (es ? "Medir apagada" : "Capture muted")) :
 		(es ? "Medir desfase" : "Measure offset");
 	BUTTON_SetText(WM_GetDialogItem(window, ID_CAL_ACTION), action);
 	WM_HWIN clear = WM_GetDialogItem(window, ID_CAL_CLEAR);
 	BUTTON_SetText(clear, es ? "Borrar calibración" : "Clear calibration");
+	WM_HWIN restart = WM_GetDialogItem(window, ID_CAL_RESTART_PALM);
+	BUTTON_SetText(restart, es ? "Desde cero" : "Start over");
 	if (metronomeRunning)
 		WM_HideWindow(clear);
 	else
 		WM_ShowWindow(clear);
+	if (open && !metronomeRunning)
+		WM_ShowWindow(restart);
+	else
+		WM_HideWindow(restart);
 	WM_InvalidateWindow(window);
 }
 
@@ -2322,11 +2332,12 @@ static void PracticeCalibrationCallback(WM_MESSAGE *message)
 		BUTTON_SetText(WM_GetDialogItem(message->hWin, ID_BUTTON_METRONOME_BACK), MetronomeText()->back);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_CAL_ACTION), DrawMetronomeButton);
 		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_CAL_CLEAR), DrawMetronomeButton);
+		BUTTON_SetSkin(WM_GetDialogItem(message->hWin, ID_CAL_RESTART_PALM), DrawMetronomeButton);
 		RefreshPracticeCalibration(message->hWin);
 		break;
 	case WM_PAINT:
 	{
-		const int open = calibrationPage == CAL_MUTED_DONE;
+		const int open = palm && calibrationHasMutedDraft;
 		char label[100];
 		DrawMetronomeFrame();
 		GUI_SetFont(&GUI_Fontmp100ENCNRegular34);
@@ -2337,18 +2348,23 @@ static void PracticeCalibrationCallback(WM_MESSAGE *message)
 		if (palm)
 		{
 			DrawCalibrationLine(es ? "Usa solo el Mi grave al aire (6ª cuerda)." : "Use only the low E string, unfretted.", 103);
-			DrawCalibrationLine(open ? (es ? "Sin la palma: toca tres notas y deja que suenen." :
-				"Lift your palm: play three notes and let them ring.") :
-				(es ? "Apoya la palma junto al puente y toca tres notas." : "Rest your palm by the bridge and play three muted notes."), 143);
+			if (open)
+				snprintf(label, sizeof(label), es ? "Levanta la palma: toca %u notas y deja que suenen." :
+					"Lift your palm: play %u notes and let them ring.", METRONOME_PALM_CAL_STRIKES);
+			else
+				snprintf(label, sizeof(label), es ? "Apoya la palma junto al puente y toca %u notas apagadas." :
+					"Rest your palm by the bridge and play %u muted notes.", METRONOME_PALM_CAL_STRIKES);
+			DrawCalibrationLine(label, 143);
 			DrawCalibrationLine(es ? "Deja al menos medio segundo entre notas. Toca solo esa cuerda." :
 				"Leave at least half a second between notes. Mute the other strings.", 183);
-			DrawCalibrationLine(palmOpenMin ? (es ? "Referencia guardada en esta sesión" : "Reference saved for this session") :
+			DrawCalibrationLine(open ? (es ? "Notas apagadas listas; falta medir sin apagar." : "Muted notes captured; open notes still needed.") :
+				palmOpenMin ? (es ? "Referencia guardada en esta sesión" : "Reference saved for this session") :
 				(es ? "Sin referencia guardada" : "No reference saved"), 301);
 		}
 		else
 		{
-			snprintf(label, sizeof(label), es ? "Escucha el clic fijo a %u BPM y luego toca con él." :
-				"Listen to the fixed %u BPM click, then play along.", METRONOME_PICK_CAL_BPM);
+			snprintf(label, sizeof(label), es ? "Escucha dos clics a %u BPM y luego toca con el clic." :
+				"Listen to two clicks at %u BPM, then play along.", METRONOME_PICK_CAL_BPM);
 			DrawCalibrationLine(label, 103);
 			DrawCalibrationLine(es ? "Toca una nota por clic (negras), a un volumen cómodo." :
 				"Play one single note per click (quarter notes) at a comfortable level.", 143);
@@ -2361,34 +2377,60 @@ static void PracticeCalibrationCallback(WM_MESSAGE *message)
 		GUI_SetColor(METRO_MUTED);
 		DrawCalibrationLine(es ? "Sin registro de resultados ni tiempo de práctica." : "No scoring or practice time is recorded.", 353);
 
-		const char *status = "";
+		const char *status = "", *hint = "";
 		GUI_SetFont(GUI_FONT_24B_1);
 		GUI_SetColor(METRO_TEAL);
 		if (metronomeRunning)
 		{
 			if (metronomePollMissed)
 				status = MetronomeText()->status[METRONOME_PENDING];
+			else if (!calibrationCount)
+				status = es ? "Esperando la primera nota limpia..." : "Waiting for the first clean note...";
+			else if (palm || calibrationCount == METRONOME_PICK_CAL_SAMPLES - 1u)
+				status = es ? "Midiendo... sigue tocando." : "Measuring... keep playing.";
 			else
 			{
-				snprintf(label, sizeof(label), es ? "Midiendo: %u/%u" : "Collecting: %u/%u", (unsigned int)calibrationCount,
-					palm ? METRONOME_PALM_CAL_SAMPLES : METRONOME_PICK_CAL_SAMPLES);
+				snprintf(label, sizeof(label), es ? "Clics con una sola nota: %u" : "Clicks with a single note: %u", (unsigned int)calibrationCount);
 				status = label;
 			}
 		}
 		else if (calibrationPage == CAL_ACCEPTED)
 			status = es ? "Calibración aplicada" : "Calibration applied";
 		else if (calibrationPage == CAL_MUTED_DONE)
-			status = es ? "Apagadas listas. Ahora toca sin apagar." : "Muted notes captured. Next, play open notes.";
+			status = es ? "Pulsa Medir sin apagar para seguir." : "Tap Capture open to continue.";
 		else if (calibrationPage == CAL_CANCELED)
 			status = es ? "Medición cancelada" : "Measurement canceled";
-		else if (calibrationPage == CAL_RETRY || calibrationPage == CAL_LINK_ERROR)
+		else if (calibrationPage != CAL_INTRO)
 		{
 			GUI_SetColor(METRO_AMBER);
-			status = calibrationPage == CAL_LINK_ERROR ? MetronomeText()->linkError : palm ?
-				(es ? "Sin contraste fiable. Repite la medición." : "No reliable contrast. Try again.") :
-				(es ? "Pocas notas o desfase irregular. Reintenta." : "Too few notes or inconsistent timing. Try again.");
+			switch (calibrationPage)
+			{
+			case CAL_TOO_FEW:
+				status = es ? "No se detectaron suficientes notas limpias" : "Not enough clean attacks detected";
+				hint = palm ? (es ? "Toca un poco más fuerte y separa las notas." : "Pick a little louder and space the notes apart.") :
+					(es ? "Toca una nota clara por clic; sigue hasta que termine." : "Play one clear note per click until the measurement ends.");
+				break;
+			case CAL_TIMING_UNSTEADY:
+				status = es ? "Ritmo irregular o desfase fuera de rango" : "Timing varied or offset was out of range";
+				hint = es ? "Sigue el clic de cerca sin adelantar ni retrasar la nota a propósito." :
+					"Stay close to the click; don't deliberately play ahead or behind.";
+				break;
+			case CAL_PALM_UNSTEADY:
+				status = es ? "La duración de las notas varió demasiado" : "The notes' decay varied too much";
+				hint = es ? "Repite con la misma posición de la palma en cada nota." : "Retry with the same palm position for each note.";
+				break;
+			case CAL_PALM_SEPARATION:
+				status = es ? "Poca diferencia entre apagadas y abiertas" : "Muted and open notes didn't differ enough";
+				hint = es ? "Levanta bien la palma, o empieza de cero apagando más." : "Lift your palm fully, or start over with more damping.";
+				break;
+			case CAL_LINK_ERROR:
+				status = MetronomeText()->linkError;
+				break;
+			}
 		}
 		DrawCalibrationLine(status, 237);
+		GUI_SetFont(GUI_FONT_20_1);
+		DrawCalibrationLine(hint, 269);
 		break;
 	}
 	case WM_NOTIFY_PARENT:
@@ -2401,6 +2443,8 @@ static void PracticeCalibrationCallback(WM_MESSAGE *message)
 				calibrationAction = metronomeRunning ? CAL_ACTION_STOP : CAL_ACTION_START;
 			else if (id == ID_CAL_CLEAR && !metronomeRunning)
 				calibrationAction = CAL_ACTION_CLEAR;
+			else if (id == ID_CAL_RESTART_PALM && !metronomeRunning && calibrationHasMutedDraft)
+				calibrationAction = CAL_ACTION_RESTART_PALM;
 		}
 		break;
 	default:
@@ -2416,7 +2460,7 @@ static MetronomeSettings CalibrationRequest(void)
 	settings.picking_offset_ms = 0;
 	settings.palm_muted_max = settings.palm_open_min = 0;
 	if (metronomeMode == PRACTICE_PALM_MUTE)
-		settings.calibration = calibrationPage == CAL_MUTED_DONE ? METRONOME_CAL_PALM_OPEN : METRONOME_CAL_PALM_MUTED;
+		settings.calibration = calibrationHasMutedDraft ? METRONOME_CAL_PALM_OPEN : METRONOME_CAL_PALM_MUTED;
 	else
 	{
 		const MetronomeProfile *profile = &metronomeProfiles[metronomeMode];
@@ -2434,7 +2478,8 @@ static void ClosePracticeCalibration(void)
 	if (hWinPracticeCalibration)
 		GUI_EndDialog(hWinPracticeCalibration, 0);
 	hWinPracticeCalibration = 0;
-	calibrationRequested = calibrationAction = calibrationPage = calibrationCount = calibrationMutedDraft = 0;
+	calibrationRequested = calibrationAction = calibrationPage = calibrationCount = 0;
+	calibrationMutedDraft = calibrationHasMutedDraft = 0;
 }
 
 /* Returns whether the guide owns the panel for this iteration. No widget
@@ -2474,43 +2519,47 @@ static int ServicePracticeCalibration(void)
 	const uint8_t previousPage = calibrationPage, wasRunning = metronomeRunning;
 	const uint32_t now = GetSysTime();
 	calibrationAction = CAL_ACTION_NONE;
-	if (action == CAL_ACTION_CLEAR && !metronomeRunning)
+	if (!metronomeRunning && (action == CAL_ACTION_CLEAR || action == CAL_ACTION_RESTART_PALM))
 	{
-		if (metronomeMode == PRACTICE_PICKING_COACH)
-			pickingOffsetMs = 0;
-		else
-			palmMutedMax = palmOpenMin = 0;
+		if (action == CAL_ACTION_CLEAR)
+		{
+			if (metronomeMode == PRACTICE_PICKING_COACH)
+				pickingOffsetMs = 0;
+			else
+				palmMutedMax = palmOpenMin = 0;
+		}
 		calibrationPage = CAL_INTRO;
-		calibrationMutedDraft = 0;
+		calibrationCount = calibrationMutedDraft = calibrationHasMutedDraft = 0;
 	}
 	else if (action == CAL_ACTION_STOP && metronomeRunning)
 	{
 		calibrationPage = SendMetronomeStop(NULL) ? CAL_CANCELED : CAL_LINK_ERROR;
-		calibrationCount = calibrationMutedDraft = 0;
+		calibrationCount = calibrationMutedDraft = calibrationHasMutedDraft = 0;
 	}
 	else if ((action == CAL_ACTION_START && !metronomeRunning) || (metronomeRunning &&
 		now - metronomeLastSend >= (metronomePollMissed ? METRO_ANALYSIS_RETRY_MS : METRONOME_REFRESH_MS)))
 	{
 		const uint8_t start = !metronomeRunning;
 		MetronomeSettings settings = start ? CalibrationRequest() : metronomeSent;
-		if (start && settings.calibration != METRONOME_CAL_PALM_OPEN)
+		if (start)
 			calibrationPage = CAL_INTRO;
 		MetronomeTelemetry live = metronome_no_telemetry(settings.config);
 		uint8_t error = 0;
 		ExchangeMetronomeRun(settings, now, start, &live, &error);
 		calibrationCount = live.calibration.count;
 		if (!metronomeRunning)
-		{
 			calibrationPage = CAL_LINK_ERROR;
-			calibrationMutedDraft = 0;
-		}
 		else if (live.calibration.state == METRONOME_CAL_READY || live.calibration.state == METRONOME_CAL_REJECTED)
 		{
 			MetronomeTelemetry stopped;
 			if (!SendMetronomeStop(&stopped) || stopped.state == METRONOME_EXPIRED)
 				calibrationPage = CAL_LINK_ERROR;
 			else if (live.calibration.state == METRONOME_CAL_REJECTED)
-				calibrationPage = CAL_RETRY;
+			{
+				const uint8_t picking = settings.calibration == METRONOME_CAL_PICKING;
+				const uint8_t required = picking ? METRONOME_PICK_CAL_SAMPLES : METRONOME_PALM_CAL_SAMPLES;
+				calibrationPage = calibrationCount < required ? CAL_TOO_FEW : picking ? CAL_TIMING_UNSTEADY : CAL_PALM_UNSTEADY;
+			}
 			else if (settings.calibration == METRONOME_CAL_PICKING)
 			{
 				pickingOffsetMs = (int8_t)live.calibration.value;
@@ -2519,18 +2568,18 @@ static int ServicePracticeCalibration(void)
 			else if (settings.calibration == METRONOME_CAL_PALM_MUTED)
 			{
 				calibrationMutedDraft = (uint8_t)live.calibration.value;
+				calibrationHasMutedDraft = 1;
 				calibrationPage = CAL_MUTED_DONE;
 			}
 			else if (metronome_valid_palm_reference(calibrationMutedDraft, (uint8_t)live.calibration.value))
 			{
 				palmMutedMax = calibrationMutedDraft;
 				palmOpenMin = (uint8_t)live.calibration.value;
+				calibrationMutedDraft = calibrationHasMutedDraft = 0;
 				calibrationPage = CAL_ACCEPTED;
 			}
 			else
-				calibrationPage = CAL_RETRY;
-			if (calibrationPage != CAL_MUTED_DONE)
-				calibrationMutedDraft = 0;
+				calibrationPage = CAL_PALM_SEPARATION;
 		}
 	}
 	if (action || calibrationCount != previousCount || metronomePollMissed != previousMissed ||

@@ -140,9 +140,10 @@ enum
 };
 
 #define METRONOME_PICK_CAL_BPM 72u
-#define METRONOME_PICK_CAL_SAMPLES 9u
+#define METRONOME_PICK_CAL_SAMPLES 9u /* Minimum clean buckets; v8 terminal count. */
 #define METRONOME_PICK_OFFSET_MAX_MS 60
-#define METRONOME_PALM_CAL_SAMPLES 3u
+#define METRONOME_PALM_CAL_SAMPLES 3u /* v8 terminal count, not the raw strike count. */
+#define METRONOME_PALM_CAL_STRIKES 5u
 #define METRONOME_PALM_RATIO_MAX 127u
 #define METRONOME_PALM_CAL_MIN_GAP 14
 
@@ -287,7 +288,7 @@ typedef struct
 {
     int16_t value; /* Ready only: signed ms, or an endpoint of a palm reference. */
     uint8_t state;
-    uint8_t count;
+    uint8_t count; /* Saturates below completion during collection; terminal count on a quality refusal. */
 } MetronomeCalibrationTelemetry;
 
 typedef struct

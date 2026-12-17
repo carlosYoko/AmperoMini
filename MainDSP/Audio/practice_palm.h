@@ -1,22 +1,23 @@
 #ifndef PRACTICE_PALM_H
 #define PRACTICE_PALM_H
 
-#include "practice_attack.h"
+#include "practice_rise.h"
 
-/* Equal 12-cell windows, roughly 3–12 ms and 29–38 ms after onset.
- * Wait ~62 ms before publishing, to reject a detectable overlapping attack. */
-#define PRACTICE_PALM_ATTACK_START 4u
-#define PRACTICE_PALM_TAIL_START 40u
-#define PRACTICE_PALM_WINDOW 12u
+/* Integrate about one low-E period in each window, about two periods apart,
+ * so the windows see similar phase coverage: ~0–12 and ~25–37 ms. */
+#define PRACTICE_PALM_WINDOW 17u
+#define PRACTICE_PALM_TAIL_START (2u * PRACTICE_PALM_WINDOW)
 #define PRACTICE_PALM_GUARD 86u
 #define PRACTICE_PALM_CAL_SPACING 400u /* ~290 ms before a reference hit. */
+/* A hit has already cleared the instantaneous rise gate. This full-period
+ * RMS floor can be slightly lower: a soft muted note spends much of it quiet. */
 #define PRACTICE_PALM_ATTACK_FLOOR (PRACTICE_PALM_WINDOW * 12u * 12u)
 #define PRACTICE_PALM_MARGIN 3u
 
 typedef struct
 {
-    uint32_t attack_energy, tail_energy;
-    uint32_t peak;
+    uint64_t attack_energy, tail_energy;
+    PracticeRise rises;
     uint16_t since_rise;
     uint8_t age; /* Zero when not capturing. */
     uint8_t latest;
@@ -27,38 +28,32 @@ static inline void practice_palm_interrupt(PracticePalm *palm)
     *palm = (PracticePalm){.latest = METRONOME_PALM_UNCLASSIFIED};
 }
 
-/* Only consume the existing detector's cell summaries. Square the mean
- * envelope (not raw PCM) and divide the two equal-window energies once per
- * accepted note. Downscaling keeps both summations in 32 bits for 24-bit PCM. */
-static inline uint8_t practice_palm_cell(PracticePalm *palm, PracticeEnvelope cell, uint8_t onset,
+/* Palm needs an isolated decay, so it checks for fresh rises irrespective
+ * of the shared onset lockout. Allow the initial waveform to build. */
+static inline uint8_t practice_palm_cell(PracticePalm *palm, PracticeEnvelope cell,
                                         uint16_t spacing, uint8_t *ratio)
 {
     if (!cell.ready)
         return 0;
     if (palm->since_rise < spacing)
         ++palm->since_rise;
-    /* In the initial attack window a normal waveform can still be building.
-     * Only a second, substantial jump is evidence of a very fast retrigger. */
-    const uint8_t overlap = cell.rise && (palm->age >= PRACTICE_PALM_ATTACK_START + PRACTICE_PALM_WINDOW ||
-        (palm->age >= PRACTICE_PALM_ATTACK_START && cell.amplitude > 2u * palm->peak));
-    if (onset || overlap)
+    const uint32_t a = cell.amplitude; /* At most 65535 for signed 24-bit PCM. */
+    const PracticeRiseGate gate = !palm->age ? PRACTICE_RISE_IDLE :
+        palm->age < 4u ? PRACTICE_RISE_HISTORY_ONLY :
+        palm->age < PRACTICE_RISE_CREST_CELLS ? PRACTICE_RISE_BUILDING : PRACTICE_RISE_SETTLED;
+    if (practice_rise_cell(&palm->rises, cell, gate))
     {
-        uint8_t isolated = onset && !palm->age && palm->since_rise >= spacing;
-        *palm = (PracticePalm){.age = isolated, .peak = cell.amplitude, .latest = METRONOME_PALM_UNCLASSIFIED};
+        palm->age = !palm->age && palm->since_rise >= spacing;
+        palm->since_rise = 0;
+        palm->attack_energy = palm->age ? a * a : 0;
+        palm->tail_energy = 0;
+        palm->latest = METRONOME_PALM_UNCLASSIFIED;
         return 0;
     }
     if (!palm->age)
-    {
-        /* Lockout can hide more rises after an overlap canceled capture. */
-        if (cell.rise)
-            palm->since_rise = 0;
         return 0;
-    }
     const unsigned int age = palm->age++;
-    if (cell.amplitude > palm->peak)
-        palm->peak = cell.amplitude;
-    const uint32_t a = cell.amplitude / 4u;
-    if (age >= PRACTICE_PALM_ATTACK_START && age < PRACTICE_PALM_ATTACK_START + PRACTICE_PALM_WINDOW)
+    if (age < PRACTICE_PALM_WINDOW)
         palm->attack_energy += a * a;
     else if (age >= PRACTICE_PALM_TAIL_START && age < PRACTICE_PALM_TAIL_START + PRACTICE_PALM_WINDOW)
         palm->tail_energy += a * a;

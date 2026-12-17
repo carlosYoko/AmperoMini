@@ -193,7 +193,6 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             if (command->settings.calibration)
             {
                 engine->calibration.data.state = METRONOME_CAL_COLLECTING;
-                engine->calibration.low = METRONOME_PALM_RATIO_MAX;
                 engine->calibration.left = command->settings.calibration == METRONOME_CAL_PICKING ?
                     PRACTICE_CAL_PICK_BEATS * METRONOME_MINUTE_SAMPLES / METRONOME_PICK_CAL_BPM :
                     PRACTICE_CAL_PALM_SECONDS * METRONOME_SAMPLE_RATE;
@@ -397,6 +396,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
     const int32_t scale = 1 << settings->volume;
     const uint8_t picking = mode == METRONOME_ANALYSIS_PICKING && !stage;
     const uint8_t attacks = metronome_uses_attacks(mode);
+    const uint8_t rise_checks = mode == METRONOME_ANALYSIS_PALM || stage == METRONOME_CAL_PICKING;
     PracticeAnalysis *analysis = &engine->analysis;
     PracticeCalibration *cal = &engine->calibration;
     if (muted)
@@ -416,6 +416,8 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
         practice_prime(analysis, PRACTICE_REFRACTORY_CELLS);
         if (mode == METRONOME_ANALYSIS_PALM && !engine->lead_in_left)
             practice_palm_interrupt(&engine->palm);
+        if (stage == METRONOME_CAL_PICKING)
+            cal->pick_rises = (PracticeRise){0};
     }
 
     /* Phase limits are exact sample distances from the scheduled tick:
@@ -457,11 +459,12 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             uint8_t onset = 0, level = 0;
             PracticeEnvelope cell = {0};
             const uint8_t valid = codec_input && !analysis->recovery;
+            const uint8_t refractory = analysis->detector.refractory;
             if (codec_input)
             {
                 /* Built-in guitar path uses the even/left codec slot. */
                 onset = practice_detect_envelope(&analysis->detector, codec_input[0], &level,
-                                                 mode == METRONOME_ANALYSIS_PALM ? &cell : 0);
+                                                 rise_checks ? &cell : 0);
                 if (analysis->recovery)
                     --analysis->recovery;
             }
@@ -498,11 +501,15 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
                 practice_score(analysis, timing, valid, onset);
             }
             else if (stage == METRONOME_CAL_PICKING)
-                practice_cal_pick_frame(cal, engine->phase, METRONOME_MINUTE_SAMPLES, engine->increment, valid, onset);
+            {
+                const uint8_t duplicate = valid && cell.ready && practice_cal_pick_duplicate(cal, cell, refractory);
+                practice_cal_pick_frame(cal, engine->phase, METRONOME_MINUTE_SAMPLES, engine->increment,
+                                        valid, onset, duplicate);
+            }
             else if (mode == METRONOME_ANALYSIS_PALM)
             {
                 uint8_t ratio;
-                if (valid && practice_palm_cell(&engine->palm, cell, onset, palm_spacing, &ratio))
+                if (valid && practice_palm_cell(&engine->palm, cell, palm_spacing, &ratio))
                 {
                     if (stage)
                         practice_cal_palm_add(cal, stage, ratio);
@@ -513,7 +520,7 @@ static inline void metronome_process_block(MetronomeEngine *engine, const Metron
             else if (valid && level)
                 practice_append_level(&analysis->data, level);
             if (stage && cal->data.state == METRONOME_CAL_COLLECTING && --cal->left == 0)
-                cal->data.state = METRONOME_CAL_REJECTED;
+                practice_cal_timeout(cal, stage);
         }
         /* Skip lead-in PCM too; if the boundary falls inside this callback
          * the detector must start at the corresponding current sample. */

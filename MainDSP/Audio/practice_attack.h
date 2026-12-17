@@ -30,7 +30,7 @@ typedef struct
 {
     uint32_t amplitude;
     uint8_t ready;
-    uint8_t rise; /* Relative rise before lockout, for Palm isolation checks. */
+    uint8_t rise; /* Relative rise before lockout, not necessarily a distinct attack. */
 } PracticeEnvelope;
 
 typedef struct
