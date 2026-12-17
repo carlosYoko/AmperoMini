@@ -28,6 +28,13 @@ typedef struct
 
 typedef struct
 {
+    uint32_t amplitude;
+    uint8_t ready;
+    uint8_t rise; /* Relative rise before lockout, not necessarily a distinct attack. */
+} PracticeEnvelope;
+
+typedef struct
+{
     PracticeDetector detector;
     uint16_t recovery;
     uint8_t window;
@@ -62,7 +69,8 @@ static inline uint8_t practice_level(uint32_t peak)
  * once the short capture has finished. The DC estimator has ~46 ms time
  * constant. A rising envelope must clear both a noise floor and a relative
  * rise above recent input energy, with a lockout against double triggers. */
-static inline uint8_t practice_detect(PracticeDetector *detector, int32_t pcm, uint8_t *level)
+static inline uint8_t practice_detect_envelope(PracticeDetector *detector, int32_t pcm, uint8_t *level,
+                                               PracticeEnvelope *cell)
 {
     int32_t delta = pcm / 256 - detector->dc / 256;
     detector->dc += delta / 8;
@@ -87,8 +95,11 @@ static inline uint8_t practice_detect(PracticeDetector *detector, int32_t pcm, u
     }
 
     uint32_t background = detector->background / 256u;
-    uint8_t onset = !detector->refractory && envelope >= PRACTICE_NOISE_FLOOR &&
-                    envelope > background + background / 2u + background / 4u + PRACTICE_NOISE_FLOOR / 2u;
+    const uint8_t rise = envelope >= PRACTICE_NOISE_FLOOR &&
+                         envelope > background + background / 2u + background / 4u + PRACTICE_NOISE_FLOOR / 2u;
+    const uint8_t onset = !detector->refractory && rise;
+    if (cell)
+        *cell = (PracticeEnvelope){envelope, 1, rise};
     if (detector->refractory)
         --detector->refractory;
     if (onset)
@@ -103,6 +114,11 @@ static inline uint8_t practice_detect(PracticeDetector *detector, int32_t pcm, u
     else
         detector->background -= (detector->background - target) / 32u;
     return onset;
+}
+
+static inline uint8_t practice_detect(PracticeDetector *detector, int32_t pcm, uint8_t *level)
+{
+    return practice_detect_envelope(detector, pcm, level, 0);
 }
 
 static inline void practice_append_level(MetronomeAnalysisTelemetry *data, uint8_t level)
