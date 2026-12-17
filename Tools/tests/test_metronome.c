@@ -40,7 +40,7 @@ static void test_config(void)
 
 static MetronomeCommand publish_plain(MetronomeCommand previous, uint16_t config, uint8_t restart)
 {
-    const MetronomeSettings settings = {config, {0}};
+    const MetronomeSettings settings = {.config = config};
     return metronome_publish(previous, &settings, restart);
 }
 
@@ -275,17 +275,17 @@ static void test_lease_expiry(void)
 static void test_training_wire(void)
 {
     MetronomeSettings settings = {metronome_pack_config(80, 1, 1, 1, 1, 1),
-                                  {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}};
+                                  {METRONOME_RAMP_MEASURES, 16, 20, 250, 60, 4}, {0}};
     MetronomeSettings decoded;
-    MetronomeTelemetry data = {3600, 7, METRONOME_LEAD_IN, 80, 4};
+    MetronomeTelemetry data = {3600, 7, METRONOME_LEAD_IN, 80, 4, 0};
     MetronomeTelemetry readback;
     uint8_t restart;
     uint16_t token;
     volatile uint8_t request[METRONOME_REQUEST_BYTES];
     volatile uint8_t reply[METRONOME_REPLY_BYTES];
     /* The payload byte layout is fixed and independent of C struct padding. */
-    const uint8_t request_bytes[] = {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 1};
-    const uint8_t reply_bytes[] = {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 1};
+    const uint8_t request_bytes[] = {0, 5, 5, 11, 1, 1, 16, 20, 10, 15, 60, 4, 5, 11, 2, 1, 2, 0, 0, 0};
+    const uint8_t reply_bytes[] = {1, 7, 2, 0, 5, 4, 0, 1, 14, 0, 5, 11, 2, 1, 2, 0};
     metronome_encode_request(request, &settings, 1, 0x12b5);
     for (unsigned int i = 0; i < sizeof(request); ++i)
         assert(request[i] == request_bytes[i]);
@@ -294,7 +294,8 @@ static void test_training_wire(void)
 
     const uint8_t bad_fields[][2] = {{0, 0xff}, {3, 0x03}, {4, 2}, {5, 3}, {5, 0},
                                     {6, 0}, {6, 17}, {7, 0}, {7, 21}, {8, 0xfe},
-                                    {10, 61}, {11, 5}, {12, 0x7f}, {16, 0}};
+                                    {10, 61}, {11, 5}, {12, 0x7f}, {16, 1}, {17, 1},
+                                    {17, 2}, {17, 3}, {18, 1}, {19, 1}};
     for (unsigned int i = 0; i < sizeof(bad_fields) / sizeof(*bad_fields); ++i)
     {
         uint8_t index = bad_fields[i][0];
@@ -315,7 +316,7 @@ static void test_training_wire(void)
            readback.lead_in_bar == data.lead_in_bar && readback.remaining_seconds == data.remaining_seconds);
     assert(!metronome_decode_reply(reply, &settings, 0x12b6, &readback));
     const uint8_t bad_reply[][2] = {{0, 0}, {1, 8}, {1, 0x7f}, {2, METRONOME_PENDING}, {2, 0xff},
-                                   {3, 1}, {4, 0xff}, {5, 0}, {5, 5}, {6, 1}, {8, 0xff}, {14, 0}};
+                                   {3, 1}, {4, 0xff}, {5, 0}, {5, 5}, {6, 1}, {8, 0xff}, {14, 1}, {15, 1}};
     for (unsigned int i = 0; i < sizeof(bad_reply) / sizeof(*bad_reply); ++i)
     {
         uint8_t index = bad_reply[i][0];
@@ -339,7 +340,7 @@ static void test_training_wire(void)
 
     settings.config |= METRONOME_ENABLED;
     settings.training.max_bpm = 100;
-    data = (MetronomeTelemetry){12, 0, METRONOME_PRACTICE, 100, 0};
+    data = (MetronomeTelemetry){12, 0, METRONOME_PRACTICE, 100, 0, 0};
     assert(metronome_valid_telemetry(&settings, &data));
     data.bpm = 101;
     assert(!metronome_valid_telemetry(&settings, &data));
@@ -370,7 +371,7 @@ static void test_measure_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 1, 0, 1, 0, 1),
-                                  {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}};
+                                  {METRONOME_RAMP_MEASURES, 2, 7, 130, 0, 2}, {0}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t bar = 3u * METRONOME_MINUTE_SAMPLES / 120u;
     MetronomeTelemetry live = play_muted(&engine, &command, 1);
@@ -403,7 +404,7 @@ static void test_minute_ramp(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(137, 0, 1, 0, 2, 1),
-                                  {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}};
+                                  {METRONOME_RAMP_MINUTES, 1, 8, 0, 0, 0}, {0}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     /* The one-minute threshold falls between downbeats at beats 136 and 140. */
     const uint32_t first = expected_onset(140, 137);
@@ -425,7 +426,7 @@ static void test_duration_and_training_expiry(void)
 {
     MetronomeEngine engine = {0};
     MetronomeSettings settings = {metronome_pack_config(120, 0, 1, 1, 0, 1),
-                                  {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}};
+                                  {METRONOME_RAMP_NONE, 0, 0, 0, 1, 4}, {0}};
     MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
     const uint32_t lead = 8u * METRONOME_SAMPLE_RATE;
     int32_t out[FRAMES * 2u] = {0};
@@ -472,6 +473,117 @@ static void test_duration_and_training_expiry(void)
     assert(live.state == METRONOME_LEAD_IN && live.position == 0 && live.remaining_seconds == 120);
 }
 
+static void test_pattern_samples(MetronomePattern pattern, uint8_t meter, uint8_t subdivision,
+                                 unsigned int quarter_beats, unsigned int on, unsigned int off)
+{
+    const uint8_t bpm = 247; /* Fractional sample period exercises wrap without drift. */
+    const unsigned int speed = (subdivision + 1u) * bpm;
+    const unsigned int bar = quarter_beats * (subdivision + 1u);
+    const unsigned int unit = pattern.mode == METRONOME_PATTERN_SILENT_CLICK ? bar : 1;
+    const unsigned int final_pulse = 2u * (on + off) * unit;
+    const uint32_t last_frame = expected_onset(final_pulse, speed) + TICK_FRAMES;
+    MetronomeEngine engine = {0};
+    MetronomeSettings settings = {metronome_pack_config(bpm, subdivision, meter, 1, 0, 1), {0}, pattern};
+    MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
+    uint32_t pulse = 0, onset = 0, next = expected_onset(1, speed);
+    unsigned int step = 0;
+
+    for (uint32_t block = 0; block <= last_frame / FRAMES; ++block)
+    {
+        int32_t out[FRAMES * 2u] = {0};
+        if (block % 21u == 0)
+            command = metronome_publish(command, &settings, 0);
+        metronome_mix(&engine, &command, out, FRAMES, 0);
+        for (uint32_t j = 0; j < FRAMES; ++j)
+        {
+            uint32_t frame = block * FRAMES + j;
+            if (frame == next)
+            {
+                onset = next;
+                next = expected_onset(++pulse + 1u, speed);
+                step = (pulse / unit) % (on + off);
+            }
+            uint32_t age = frame - onset;
+            int32_t want = step < on && age < TICK_FRAMES ? tones[pulse % bar ? 0 : BELL][2u * age] : 0;
+            /* This checks the entire gap, and the exact first resumed waveform.
+             * For Silent Click every resumed waveform must be the downbeat bell. */
+            assert(out[2u * j] == want && out[2u * j + 1u] == want);
+        }
+        MetronomeTelemetry live = ack(&engine, &command);
+        assert(metronome_valid_telemetry(&settings, &live));
+        assert(live.state == METRONOME_PRACTICE && live.bpm == bpm && live.position == pulse % bar);
+        assert(live.cycle_step == step + 1u);
+    }
+    assert(pulse == final_pulse);
+}
+
+static void test_pattern_transport_and_wire(void)
+{
+    MetronomeEngine engine = {0};
+    MetronomeSettings settings = {
+        metronome_pack_config(250, 3, 1, 1, 0, 1), {0}, {METRONOME_PATTERN_BURSTS, 0, 3}
+    };
+    MetronomeCommand command = metronome_publish((MetronomeCommand){0}, &settings, 1);
+    /* Master mute still advances the clock into the first rest pulse. */
+    MetronomeTelemetry live = play_muted(&engine, &command, expected_onset(4, 1000) + 1);
+    assert(live.cycle_step == 5 && live.position == 4);
+
+    uint8_t request[METRONOME_REQUEST_BYTES], reply[METRONOME_REPLY_BYTES];
+    MetronomeSettings decoded;
+    MetronomeTelemetry readback;
+    uint8_t restart;
+    uint16_t token;
+    metronome_encode_request(request, &settings, 1, 42);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(metronome_same_settings(&settings, &decoded) && restart == 1 && token == 42);
+    request[18] = 4;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    request[18] = settings.pattern.burst_index;
+    request[19] = 4;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+
+    metronome_encode_reply(reply, 1, &live, 42);
+    assert(metronome_decode_reply(reply, &settings, 42, &readback));
+    assert(readback.cycle_step == 5 && readback.position == 4);
+    reply[15] = 21; /* 4 audible + 16 silent pulses. */
+    assert(!metronome_decode_reply(reply, &settings, 42, &readback));
+    reply[15] = 0;
+    assert(!metronome_decode_reply(reply, &settings, 42, &readback));
+
+    /* A pattern-only edit must discard the previous cycle position. */
+    settings.pattern.rest_index = 2;
+    command = metronome_publish(command, &settings, 0);
+    assert(ack(&engine, &command).state == METRONOME_PENDING && !ack(&engine, &command).cycle_step);
+    live = play_muted(&engine, &command, 1);
+    assert(live.cycle_step == 1 && live.position == 0);
+    live = play_muted(&engine, &command, expected_onset(4, 1000));
+    assert(live.cycle_step == 5 && live.position == 4);
+
+    /* Explicit Stop and Start from a gap clear the old clock and cycle. */
+    settings.config &= ~METRONOME_ENABLED;
+    command = metronome_publish(command, &settings, 0);
+    live = play_muted(&engine, &command, 1);
+    assert(live.state == METRONOME_IDLE && live.position == METRONOME_POSITION_INVALID && !live.cycle_step);
+    settings.config |= METRONOME_ENABLED;
+    command = metronome_publish(command, &settings, 1);
+    int32_t out[TICK_FRAMES * 2u] = {0};
+    metronome_mix(&engine, &command, out, TICK_FRAMES, 0);
+    assert(memcmp(out, tones[BELL], sizeof(out)) == 0);
+    live = ack(&engine, &command);
+    assert(live.cycle_step == 1 && live.position == 0);
+
+    settings.pattern = (MetronomePattern){.mode = METRONOME_PATTERN_SILENT_CLICK};
+    metronome_encode_request(request, &settings, 1, 42);
+    assert(metronome_decode_request(request, &decoded, &restart, &token));
+    assert(metronome_same_settings(&settings, &decoded));
+    request[18] = 1;
+    assert(!metronome_decode_request(request, &decoded, &restart, &token));
+    live.cycle_step = 8;
+    assert(metronome_valid_telemetry(&settings, &live));
+    live.cycle_step = 9;
+    assert(!metronome_valid_telemetry(&settings, &live));
+}
+
 int main(void)
 {
     test_config();
@@ -485,6 +597,16 @@ int main(void)
     test_position_ack();
     test_lease_expiry();
     test_training_wire();
+    const unsigned int bursts[] = {4, 6, 8, 16}, rests[] = {2, 4, 8, 16};
+    for (uint8_t on = 0; on < 4; ++on)
+        for (uint8_t off = 0; off < 4; ++off)
+            test_pattern_samples((MetronomePattern){METRONOME_PATTERN_BURSTS, on, off},
+                                 1, 3, 4, bursts[on], rests[off]);
+    const MetronomePattern silent = {.mode = METRONOME_PATTERN_SILENT_CLICK};
+    test_pattern_samples(silent, 0, 0, 3, 4, 4);
+    test_pattern_samples(silent, 1, 2, 4, 4, 4);
+    test_pattern_samples(silent, 2, 3, 6, 4, 4);
+    test_pattern_transport_and_wire();
     test_measure_ramp();
     test_minute_ramp();
     test_duration_and_training_expiry();

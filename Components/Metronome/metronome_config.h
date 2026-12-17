@@ -101,11 +101,56 @@ typedef struct
     uint8_t lead_in;
 } MetronomeTraining;
 
+enum
+{
+    METRONOME_PATTERN_CONTINUOUS,
+    METRONOME_PATTERN_BURSTS,
+    METRONOME_PATTERN_SILENT_CLICK
+};
+
+#define METRONOME_BURST_OPTION_COUNT 4u
+#define METRONOME_AUDIBLE_BARS 4u
+#define METRONOME_SILENT_CYCLE_BARS (2u * METRONOME_AUDIBLE_BARS)
+
+typedef struct
+{
+    uint8_t mode;
+    uint8_t burst_index;
+    uint8_t rest_index;
+} MetronomePattern;
+
 typedef struct
 {
     uint16_t config;
     MetronomeTraining training;
+    MetronomePattern pattern;
 } MetronomeSettings;
+
+static inline uint8_t metronome_burst_pulses(uint8_t index)
+{
+    static const uint8_t pulses[METRONOME_BURST_OPTION_COUNT] = {4, 6, 8, 16};
+    return pulses[index]; /* Caller has validated the setting. */
+}
+
+static inline uint8_t metronome_rest_pulses(uint8_t index)
+{
+    static const uint8_t pulses[METRONOME_BURST_OPTION_COUNT] = {2, 4, 8, 16};
+    return pulses[index];
+}
+
+static inline uint8_t metronome_cycle_length(const MetronomePattern *pattern)
+{
+    if (pattern->mode == METRONOME_PATTERN_BURSTS)
+        return metronome_burst_pulses(pattern->burst_index) + metronome_rest_pulses(pattern->rest_index);
+    return pattern->mode == METRONOME_PATTERN_SILENT_CLICK ? METRONOME_SILENT_CYCLE_BARS : 0;
+}
+
+static inline uint8_t metronome_pattern_audible(const MetronomePattern *pattern, uint8_t cycle_step)
+{
+    if (pattern->mode == METRONOME_PATTERN_BURSTS)
+        return cycle_step <= metronome_burst_pulses(pattern->burst_index);
+    return pattern->mode != METRONOME_PATTERN_SILENT_CLICK || cycle_step <= METRONOME_AUDIBLE_BARS;
+}
 
 enum
 {
@@ -124,6 +169,7 @@ typedef struct
     uint8_t state;
     uint8_t bpm;
     uint8_t lead_in_bar; /* One-based, nonzero only during lead-in. */
+    uint8_t cycle_step;  /* One-based pulse (bursts) or bar (silent click); 0 if not applicable. */
 } MetronomeTelemetry;
 
 static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const MetronomeSettings *b)
@@ -131,7 +177,9 @@ static inline uint8_t metronome_same_settings(const MetronomeSettings *a, const 
     return a->config == b->config && a->training.mode == b->training.mode &&
            a->training.interval == b->training.interval && a->training.step == b->training.step &&
            a->training.max_bpm == b->training.max_bpm &&
-           a->training.duration_minutes == b->training.duration_minutes && a->training.lead_in == b->training.lead_in;
+           a->training.duration_minutes == b->training.duration_minutes && a->training.lead_in == b->training.lead_in &&
+           a->pattern.mode == b->pattern.mode && a->pattern.burst_index == b->pattern.burst_index &&
+           a->pattern.rest_index == b->pattern.rest_index;
 }
 
 static inline uint8_t metronome_has_training(const MetronomeTraining *training)
@@ -154,16 +202,28 @@ static inline uint8_t metronome_valid_training(const MetronomeTraining *training
            (!training->max_bpm || (training->max_bpm >= METRONOME_BPM_MIN && training->max_bpm <= METRONOME_BPM_MAX));
 }
 
+static inline uint8_t metronome_valid_pattern(const MetronomeSettings *settings)
+{
+    const MetronomePattern *pattern = &settings->pattern;
+    if (pattern->mode == METRONOME_PATTERN_BURSTS)
+        return !metronome_has_training(&settings->training) &&
+               pattern->burst_index < METRONOME_BURST_OPTION_COUNT && pattern->rest_index < METRONOME_BURST_OPTION_COUNT;
+    return !pattern->burst_index && !pattern->rest_index &&
+           (pattern->mode == METRONOME_PATTERN_CONTINUOUS ||
+            (pattern->mode == METRONOME_PATTERN_SILENT_CLICK && !metronome_has_training(&settings->training)));
+}
+
 static inline uint8_t metronome_valid_request(const MetronomeSettings *settings, uint8_t restart)
 {
     return metronome_valid_config(settings->config) && metronome_valid_training(&settings->training) &&
+           metronome_valid_pattern(settings) &&
            restart <= 1u && (!restart || (settings->config & METRONOME_ENABLED));
 }
 
 static inline MetronomeTelemetry metronome_no_telemetry(uint16_t config)
 {
     MetronomeTelemetry empty = {0, METRONOME_POSITION_INVALID,
-                               (config & METRONOME_ENABLED) ? METRONOME_PENDING : METRONOME_IDLE, 0, 0};
+                               (config & METRONOME_ENABLED) ? METRONOME_PENDING : METRONOME_IDLE, 0, 0, 0};
     return empty;
 }
 
@@ -174,7 +234,7 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
     {
         return data->state == metronome_no_telemetry(settings->config).state &&
                data->position == METRONOME_POSITION_INVALID && !data->bpm &&
-               !data->lead_in_bar && !data->remaining_seconds;
+               !data->lead_in_bar && !data->remaining_seconds && !data->cycle_step;
     }
     if (data->bpm < METRONOME_BPM_MIN || data->bpm > METRONOME_BPM_MAX ||
         data->remaining_seconds > 60u * METRONOME_DURATION_MAX)
@@ -183,7 +243,12 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
     /* Terminal telemetry can refer to the end of a run whose settings were
      * edited while the completion/expiry was on its way back to the MCU. */
     if (data->state == METRONOME_COMPLETE || data->state == METRONOME_EXPIRED)
-        return data->position == METRONOME_POSITION_INVALID && !data->lead_in_bar && !data->remaining_seconds;
+        return data->position == METRONOME_POSITION_INVALID && !data->lead_in_bar && !data->remaining_seconds &&
+               !data->cycle_step;
+
+    const uint8_t cycle_length = metronome_cycle_length(&settings->pattern);
+    if (data->cycle_step > cycle_length || (cycle_length && !data->cycle_step))
+        return 0;
 
     if (!metronome_valid_position(settings->config, data->position) ||
         data->position == METRONOME_POSITION_INVALID || data->remaining_seconds > 60u * training->duration_minutes)
@@ -203,9 +268,9 @@ static inline uint8_t metronome_valid_telemetry(const MetronomeSettings *setting
 
 /* Payloads start after the existing 17-byte SPI header. Both sides use these
  * helpers so the 96-byte envelope and its checksum remain unchanged. */
-#define METRONOME_WIRE_VERSION 1u
-#define METRONOME_REQUEST_BYTES 17u
-#define METRONOME_REPLY_BYTES 15u
+#define METRONOME_WIRE_VERSION 2u
+#define METRONOME_REQUEST_BYTES 20u
+#define METRONOME_REPLY_BYTES 16u
 
 static inline void metronome_write_nibbles(volatile uint8_t *wire, unsigned int count, uint16_t value)
 {
@@ -242,6 +307,9 @@ static inline void metronome_encode_request(volatile uint8_t *wire, const Metron
     wire[11] = settings->training.lead_in;
     metronome_write_nibbles(wire + 12, 4, token);
     wire[16] = METRONOME_WIRE_VERSION;
+    wire[17] = settings->pattern.mode;
+    wire[18] = settings->pattern.burst_index;
+    wire[19] = settings->pattern.rest_index;
 }
 
 static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, MetronomeSettings *settings,
@@ -258,6 +326,9 @@ static inline uint8_t metronome_decode_request(const volatile uint8_t *wire, Met
     settings->training.max_bpm = (uint8_t)max_bpm;
     settings->training.duration_minutes = wire[10];
     settings->training.lead_in = wire[11];
+    settings->pattern.mode = wire[17];
+    settings->pattern.burst_index = wire[18];
+    settings->pattern.rest_index = wire[19];
     return metronome_valid_request(settings, *restart);
 }
 
@@ -272,6 +343,7 @@ static inline void metronome_encode_reply(volatile uint8_t *wire, uint8_t ack,
     metronome_write_nibbles(wire + 6, 4, data->remaining_seconds);
     metronome_write_nibbles(wire + 10, 4, token);
     wire[14] = METRONOME_WIRE_VERSION;
+    wire[15] = data->cycle_step;
 }
 
 static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const MetronomeSettings *settings,
@@ -286,6 +358,7 @@ static inline uint8_t metronome_decode_reply(const volatile uint8_t *wire, const
     data->position = wire[1];
     data->state = wire[2];
     data->lead_in_bar = wire[5];
+    data->cycle_step = wire[15];
     return metronome_valid_telemetry(settings, data);
 }
 

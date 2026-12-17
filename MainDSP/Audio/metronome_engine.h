@@ -41,6 +41,7 @@ typedef struct
     uint8_t next_pulse;
     uint8_t position;
     uint8_t pulses_per_bar;
+    uint8_t cycle_step;
     uint8_t bell;
     uint8_t sound;
     uint8_t bpm;
@@ -107,6 +108,7 @@ static inline void metronome_receive(MetronomeEngine *engine, const MetronomeCom
             engine->phase = METRONOME_MINUTE_SAMPLES; /* Immediate downbeat on start or edit. */
             engine->next_pulse = 0;
             engine->position = METRONOME_POSITION_INVALID;
+            engine->cycle_step = 0;
             engine->sound = metronome_sound(config);
             engine->oscillator_step = steps[engine->sound];
             engine->lead_in_left = training->lead_in;
@@ -175,8 +177,18 @@ static inline int32_t metronome_next_sample(MetronomeEngine *engine)
         if (engine->next_pulse == 0 && engine->position != METRONOME_POSITION_INVALID)
             metronome_finish_measure(engine);
         engine->position = engine->next_pulse;
+        const MetronomePattern *pattern = &engine->command.settings.pattern;
+        /* Advance the pattern on this same sample, before deciding whether to
+         * emit a tick. The clock and bar position never pause in a gap. */
+        if (pattern->mode == METRONOME_PATTERN_BURSTS ||
+            (pattern->mode == METRONOME_PATTERN_SILENT_CLICK && engine->position == 0))
+        {
+            if (engine->cycle_step == metronome_cycle_length(pattern))
+                engine->cycle_step = 0;
+            ++engine->cycle_step;
+        }
         engine->bell = engine->position == 0 && (engine->command.settings.config & METRONOME_ACCENT);
-        engine->remaining = METRONOME_TICK_SAMPLES;
+        engine->remaining = metronome_pattern_audible(pattern, engine->cycle_step) ? METRONOME_TICK_SAMPLES : 0;
         engine->oscillator = 0;
         engine->bell_partial = 0;
         if (++engine->next_pulse == engine->pulses_per_bar)
@@ -290,6 +302,7 @@ static inline MetronomeSnapshot metronome_snapshot(const MetronomeEngine *engine
         {
             snapshot.data.state = engine->lead_in_left ? METRONOME_LEAD_IN : METRONOME_PRACTICE;
             snapshot.data.position = engine->position;
+            snapshot.data.cycle_step = engine->cycle_step;
             snapshot.data.bpm = engine->bpm;
             snapshot.data.remaining_seconds = (engine->practice_left + METRONOME_SAMPLE_RATE - 1u) /
                                               METRONOME_SAMPLE_RATE;
