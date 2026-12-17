@@ -386,7 +386,8 @@ static float Limit(float x, float Line)
 void complex_mul_and_add(float *tmpConv, float *tmpRef)
 {
   memset(tmp_mul_add, 0, sizeof(float) * CABINET_IR_FFT_BUFFER_FLOATS);
-	arm_cmplx_mult_cmplx_f32(tmpConv, tmpRef, tmp_mul_add, CABINET_IR_FFT_BUFFER_FLOATS);
+	/* CMSIS counts complex samples, each stored in two floats. */
+	arm_cmplx_mult_cmplx_f32(tmpConv, tmpRef, tmp_mul_add, CABINET_IR_FFT_POINTS);
 	for (int j = 0; j < CABINET_IR_FFT_BUFFER_FLOATS; j++)
 			tmp_add_store[j] += tmp_mul_add[j];
 }
