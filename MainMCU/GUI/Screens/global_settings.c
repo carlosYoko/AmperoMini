@@ -68,12 +68,15 @@ static MetronomeProfile metronomeProfiles[PRACTICE_SILENT_CLICK + 1] = {
 		.training = {.mode = METRONOME_RAMP_MEASURES, .interval = 4, .step = 3}},
 	[PRACTICE_SPEED_BURSTS] = {.bpm = 120, .meter = 1, .accent = 1,
 		.pattern = {.mode = METRONOME_PATTERN_BURSTS, .rest_index = 1}},
+	[PRACTICE_SILENT_CLICK] = {.bpm = 120, .meter = 1, .accent = 1,
+		.pattern = {.mode = METRONOME_PATTERN_SILENT_CLICK}}
 };
 static uint8_t metronomeMode;
 
 static int PracticeTileAvailable(int tile)
 {
-	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS;
+	return tile == PRACTICE_METRONOME || tile == PRACTICE_SPEED_TRAINER || tile == PRACTICE_SPEED_BURSTS ||
+		tile == PRACTICE_SILENT_CLICK;
 }
 
 /* A picker choice updates only the draft until Apply (for training fields). */
