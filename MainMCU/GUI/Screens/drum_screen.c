@@ -100,7 +100,6 @@ uint8_t  DrumTouchUserFunc(const GUI_PID_STATE * pState)
 {
 	uint8_t i;
 	uint32_t Time = GetSysTime();
-	static WM_MESSAGE * TouchUserMsg;
 	static uint8_t konb_id = 0xff;
 	static uint8_t konb_id_pre = 0xff;
 	static uint8_t konb_state = 0; 
@@ -214,34 +213,15 @@ uint8_t  DrumTouchUserFunc(const GUI_PID_STATE * pState)
 				konb_state = 0;
 			}
 		}
-		if(send_msg!=0xff)
+		if (send_msg != 0xff && hWin_Drum && WM_GetActiveWindow() == hWin_Drum && WM_IsWindow(hWin_Drum))
 		{
-			if((pState->x>=DrumFocusRectXY_mapped[konb_id][0])
-				&&(pState->x<=DrumFocusRectXY_mapped[konb_id][2]))
-			{
-				TouchUserMsg->Data.v = (pState->x-DrumFocusRectXY_mapped[konb_id][0])*100/(DrumFocusRectXY_mapped[konb_id][2]-DrumFocusRectXY_mapped[konb_id][0]);
-				if((TouchUserMsg->Data.v) < 0)
-				{
-					TouchUserMsg->Data.v = 0;
-				}
-				else if((TouchUserMsg->Data.v) > 100)
-				{
-					TouchUserMsg->Data.v = 100;
-				}
-			}
-			else if((pState->x < DrumFocusRectXY_mapped[konb_id][0]))
-			{
-				TouchUserMsg->Data.v = 0;
-			}
-			else if((pState->x > DrumFocusRectXY_mapped[konb_id][2]))
-			{
-				TouchUserMsg->Data.v = 100;
-			}
-			TouchUserMsg->MsgId = MY_MESSAGE_1+send_msg+konb_id*4;
-			if(WM_GetActiveWindow()==hWin_Drum)
-			{
-				WM_SendMessage(hWin_Drum, TouchUserMsg);
-			}
+			const int left = DrumFocusRectXY_mapped[konb_id][0];
+			const int right = DrumFocusRectXY_mapped[konb_id][2];
+			const int x = pState->x < left ? left : pState->x > right ? right : pState->x;
+			WM_MESSAGE message = {0};
+			message.Data.v = (x - left) * 100 / (right - left);
+			message.MsgId = MY_MESSAGE_1 + send_msg + konb_id * 4;
+			WM_SendMessage(hWin_Drum, &message);
 		}
 	}
 	konb_id_pre = konb_id;
@@ -401,6 +381,7 @@ static void _cbDialog(WM_MESSAGE * pMsg)
 		BUTTON_SetFont(hItem, &GUI_FontHotone_Ampero_Drum_on_off);
 		BUTTON_SetTextAlign(hItem, GUI_TA_HCENTER | GUI_TA_VCENTER);
 		BUTTON_SetSkin(hItem, _DrawSkinFlex_DRUMBTN);
+		GetDrumONOFF(&Drumonoff);
 		if (Drumonoff == 1)
 		{
 			BUTTON_SetText(hItem, "3");
