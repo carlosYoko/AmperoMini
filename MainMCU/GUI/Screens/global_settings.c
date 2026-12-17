@@ -2262,7 +2262,6 @@ static uint8_t  GlobalTouchUserFunc(const GUI_PID_STATE * pState)
 {
 	uint8_t i;
 	uint32_t Time = GetSysTime();
-	static WM_MESSAGE *TouchUserMsg;
 	static uint8_t konb_id = 0xff;
 	static uint8_t konb_id_pre = 0xff;
 	static uint8_t konb_state = 0;
@@ -2376,34 +2375,17 @@ static uint8_t  GlobalTouchUserFunc(const GUI_PID_STATE * pState)
 				konb_state = 0;
 			}
 		}
-		if (send_msg != 0xff)
+		if (send_msg != 0xff && WM_GetActiveWindow() == hWinGlobalWork)
 		{
-			if ((pState->x >= GlobalRectXY[konb_id + 7][0]) &&
-				(pState->x <= GlobalRectXY[konb_id + 7][2]))
-			{
-				TouchUserMsg->Data.v = (pState->x - GlobalRectXY[konb_id + 7][0]) * 100 / (GlobalRectXY[konb_id + 7][2] - GlobalRectXY[konb_id + 7][0]);
-				if((TouchUserMsg->Data.v) < 0)
-				{
-					TouchUserMsg->Data.v = 0;
-				}
-				else if((TouchUserMsg->Data.v) > 100)
-				{
-					TouchUserMsg->Data.v = 100;
-				}
-			}
-			else if ((pState->x < GlobalRectXY[konb_id + 7][0]))
-			{
-				TouchUserMsg->Data.v = 0;
-			}
-			else if ((pState->x > GlobalRectXY[konb_id + 7][2]))
-			{
-				TouchUserMsg->Data.v = 100;
-			}
-			TouchUserMsg->MsgId = MY_MESSAGE_1 + send_msg + konb_id * 4;
-			if (WM_GetActiveWindow() == hWinGlobalWork)
-			{
-				WM_SendMessage(hWinGlobalWork, TouchUserMsg);
-			}
+			const int left = GlobalRectXY[konb_id + 7][0];
+			const int right = GlobalRectXY[konb_id + 7][2];
+			const int x = pState->x < left ? left : pState->x > right ? right : pState->x;
+			/* WM_SendMessage dispatches synchronously. A static pointer with
+			 * no backing object wrote to address zero on the first gesture. */
+			WM_MESSAGE message = {0};
+			message.Data.v = (x - left) * 100 / (right - left);
+			message.MsgId = MY_MESSAGE_1 + send_msg + konb_id * 4;
+			WM_SendMessage(hWinGlobalWork, &message);
 		}
 	}
 	konb_id_pre = konb_id;
